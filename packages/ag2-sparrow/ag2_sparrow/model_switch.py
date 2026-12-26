@@ -114,6 +114,18 @@ class ModelSwitch:
         wanted = str(state.get("wanted") or "")
         return wanted if wanted and state.get("told") != wanted else ""
 
+    def in_force(self, state: dict) -> str:
+        """The model a pick of which changes nothing: the pick, else the model in use."""
+        return str(state.get("wanted") or state.get("current") or "")
+
+    def settling(self, wanted: str, ran: str) -> dict:
+        """What is saved once a pick is settled; only a confirmed one becomes the model in use."""
+        return {"current": wanted, "confirmed": wanted} if ran == wanted else {"wanted": ""}
+
+    def moved(self, ran: str) -> None:
+        """A settled pick the runtime no longer runs: what it ran on is shown."""
+        self.save(current=ran)
+
     def state(self) -> dict:
         try:
             with open(os.path.join(self.state_dir, FILE), encoding="utf-8") as f:
@@ -267,7 +279,7 @@ class ModelSwitch:
             self.publish(result_file, self.quoted(NOT_USABLE) + "\n")
             return "model-unknown"
         picked, outcome = ids[0], "model-picked"
-        if picked == str(state.get("wanted") or state.get("current") or ""):
+        if picked == self.in_force(state):
             # Only a model a turn has run on is "in use": a repeated pending pick is still coming.
             outcome = "model-pending" if self.pending(state) == picked else "model-same"
         else:
@@ -325,13 +337,11 @@ class ModelSwitch:
             owed.append({"picked": wanted, "ran": ran, "room": state.get("asked_in"), "key": uuid.uuid4().hex, "at": at,
                          **({"why": why[:120]} if why and outcome == "not-switched" else {}),
                          **({"edit": state["card"]} if state.get("card") else {})})
-            # Only a confirmed pick becomes the model in use: a model the runtime moved the turn to was never picked.
-            self.save(untold=owed, told=wanted, **({"current": wanted, "confirmed": wanted} if outcome == "switched"
-                                                   else {"wanted": ""}))
+            self.save(untold=owed, told=wanted, **self.settling(wanted, ran))
         elif unkeyed:
             self.save(untold=owed)
         if live and ran and wanted and not outcome and ran != state.get("current"):
-            self.save(current=ran)      # a settled pick the runtime no longer runs: what it ran on is shown
+            self.moved(ran)
         told, words = "", []
         while owed:
             first = {"picked": str(owed[0].get("picked") or ""), "ran": str(owed[0].get("ran") or ""),

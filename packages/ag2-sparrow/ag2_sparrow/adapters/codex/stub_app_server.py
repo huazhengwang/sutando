@@ -7,7 +7,7 @@ request first and echoes the decision; `[[stall]]` never completes until
 `turn/interrupt`; `[[stall-hard]]` ignores the interrupt too. `[[limit]]` fails the turn on the account's usage
 limit (a used-up rate-limit window, an `error` notification, the turn's codexErrorInfo); `[[limit-bare]]` the
 same with no rate-limit window; `[[limit-words]]` fails it on another error whose words speak of a usage limit;
-`[[noaccess]]` fails a turn that names no model as one the account cannot run; `[[fail]]` fails it on another error. A refused turn ends with no item, unless `[[worked]]` is there too: then a
+`[[move]]` moves a turn to another model. `[[noaccess]]` fails a turn that names no model as one the account cannot run; `[[fail]]` fails it on another error. A refused turn ends with no item, unless `[[worked]]` is there too: then a
 reasoning item and part of a reply come first. A prompt that opens with the shared thread's lead paragraph
 (`[shared thread] This turn is from room R, sent by S (access_tier=T, ...`) is echoed from the line after that
 paragraph, with ` room=R from=S tier=T` added, so a test sees which room and sender each turn named.
@@ -289,9 +289,10 @@ for line in sys.stdin:
         elif p.get("model") == BROKEN:
             finish_turn(tid, turn_id, item_id, "", "failed", {"message": "the model is not available"})
         else:
-            if p.get("model") == MOVED:
+            if p.get("model") == MOVED or "[[move]]" in text:
                 send({"jsonrpc": "2.0", "method": "model/rerouted",
-                      "params": {"threadId": tid, "turnId": turn_id, "fromModel": MOVED, "toModel": "gpt-5.6-sol",
+                      "params": {"threadId": tid, "turnId": turn_id, "fromModel": THREADS[tid]["model"],
+                                 "toModel": "gpt-5.6-terra" if "[[move]]" in text else "gpt-5.6-sol",
                                  "reason": "highRiskCyberActivity"}})
             finish_turn(tid, turn_id, item_id, reply)
     elif meth == "turn/interrupt":

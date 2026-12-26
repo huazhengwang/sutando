@@ -139,6 +139,17 @@ class CodexTest(unittest.TestCase):
         self.assertNotIn("gpt-6-hidden", ids)
         self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-4o")[0], 1, "Codex does not list it")
 
+    def test_a_turn_codex_moved_shows_the_model_it_ran_on_and_the_pick_beside_it(self):
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
+        page(codex_cli.main, self.work, "--set", "gpt-6-sol")
+        self.turn("task-1", codex_t.gateway_mid_task("task-1", "hi", collaborator=True))
+        self.assertNotIn("picked", page(codex_cli.main, self.work)[1])
+        self.turn("task-2", codex_t.gateway_mid_task("task-2", "[[move]] hi", collaborator=True))
+        shown = page(codex_cli.main, self.work)[1]
+        self.assertEqual((shown["current"], shown["picked"], shown["pending"]), ("gpt-5.6-terra", "gpt-6-sol", None))
+        shown = page(codex_cli.main, self.work, "--set", "gpt-5.6-terra")[1]
+        self.assertEqual((shown["current"], shown["pending"]), ("gpt-5.6-terra", "gpt-5.6-terra"), "a new pick")
+
     def test_the_page_shows_and_takes_nothing_from_a_list_another_account_was_offered(self):
         self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
         self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-6-sol")[1]["pending"], "gpt-6-sol")

@@ -455,7 +455,8 @@ def model(args) -> int:
     identity = signin_watch.codex_identity(home)
     account = signin_watch.fingerprint(identity[:2]) if identity else None
     return model_settings.command(Path(cm.work_root(cfg)) / "state", args.set,
-                                  trusted=lambda state: codex_models.read_for(state, account))
+                                  trusted=lambda state: codex_models.read_for(state, account),
+                                  in_force=codex_models.in_force)
 
 
 def session_options(p) -> None:

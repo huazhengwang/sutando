@@ -904,11 +904,14 @@ class Connector:
 
     def turn_model(self, caps):
         """The model every turn runs on, whoever sends it: the owner's pick, or the last pick of theirs that
-        took; else --model, or Codex's default by name while the pick cannot be used or has failed (None: the thread's own)."""
+        took; else --model, the one a notice said is kept, or Codex's default by name while the pick cannot be
+        used or has failed (None: the thread's own)."""
         if not getattr(self.args, "state", None):
             return self.args.model
-        return self.models.wanted() or self.models.confirmed() or self.args.model or self.models.stand_in(
-            self.configured_model, self.thread_on())
+        named, stay = self.models.wanted() or self.models.confirmed() or self.args.model, self.models.staying()
+        if named or stay:
+            return named or (stay if stay != self.thread_on() else None)
+        return self.models.stand_in(self.configured_model, self.thread_on())
 
     def card_task(self, task_id, headers, path, result_path):
         """The metrics row of a task that was a card matter (a tap, or the owner's /model or /account), else None."""
@@ -921,19 +924,26 @@ class Connector:
     def tell_model(self, status, caps, room=None, owner=True, dm=False) -> str:
         """After any turn: tell the owner once, in their DM, whether their pick took. Codex names no model
         per turn, so a completed turn ran on the pick unless Codex said it moved the turn; a failed one did not.
-        A moved turn's model is Codex's choice, not the owner's: the model in use stays the one before."""
+        The model in use is the one the turn ran on, moved or not; the notice names the one later turns ask for."""
         if status not in ("completed", "failed"):
             return ""
+        models, wanted, moved = self.models, self.models.wanted(), self.rerouted if status == "completed" else ""
+        kept = models.keeping(self.args.model, wanted) if wanted else ""      # read before this turn is recorded
         if status == "completed":
-            self.models.ran_without(self.model_used(), room if owner and dm else None)
-        wanted = self.models.wanted()
-        before = self.models.observed()
-        if not before and self.rerouted and status == "completed":
-            before = self.rerouted      # the first model any turn was seen to run on
-            self.models.ran_on(before)
-        took = bool(wanted) and status == "completed" and not (self.rerouted and self.rerouted != wanted)
-        ran = wanted if took else (before if before != wanted else "")
-        return self.models.tell(not self.models.unverified(), ran, room, may_fail=owner)
+            used = self.model_used()
+            if used or models.missing():
+                models.ran_on(used, bool(moved))
+            models.ran_without(used, room if owner and dm else None)
+        coming = models.pending(models.state())
+        if not coming:
+            return models.tell(True, models.observed(), room, may_fail=owner)
+        if wanted and status == "completed" and moved in ("", wanted):
+            return models.tell(True, wanted, room, may_fail=owner)
+        kept = kept or models.keeping(self.args.model, coming)
+        now, names = models.observed(), {m["id"]: m["name"] for m in models.offered(models.state())}
+        why = "" if now in ("", kept) else ("Codex ran your message on %s" if moved else "my last answer ran on %s") % (
+            models.display(names, now))
+        return models.tell(not models.unverified(), kept, room, may_fail=owner, why=why)
 
     def handle_server_request(self, m):
         """No human is attached, so approvals are declined (the turn continues)."""
@@ -1653,9 +1663,8 @@ class Connector:
             if not self.list_models():
                 return False
             refused = str(self.turn_ran_on or self.rerouted or self.thread_on() or self.models.observed())
-            # The refused pick is dropped: it is not passed again, nor shown as the model in use.
-            self.models.save(wanted="", confirmed="", told="", refused=refused or model_switch.REFUSED_UNNAMED,
-                             turned_down=refused,
+            # The refused pick is dropped: it is not passed again. One that took before it is used again.
+            self.models.save(**self.models.turn_down(refused), refused=refused or model_switch.REFUSED_UNNAMED,
                              held=task_id, held_room=room, held_at=time.time())
             state = self.models.state()
             shown = bool(self.models.offered(state)) and self.models.post(room, self.models.menu(state))

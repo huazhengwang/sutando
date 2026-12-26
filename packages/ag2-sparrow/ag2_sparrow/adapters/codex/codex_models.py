@@ -28,10 +28,17 @@ def read_for(state: dict, account) -> bool:
     return account is not None and state.get(LISTED_FOR) == account
 
 
+def in_force(state: dict) -> str:
+    """The model the next turn asks for: the pick, else the last one that took, else the one a notice said is kept
+    (`stay`); with none, the model in use unless Codex moved the turn to it."""
+    return str(state.get("wanted") or state.get("confirmed") or state.get("stay")
+               or ("" if state.get("moved") else state.get("current")) or "")
+
+
 class CodexModels(model_switch.ModelSwitch):
     """`account` names the sign-in the server runs on: a saved list counts only for the one it was read for.
-    The saved `current` is a model a turn was seen to run on, else ''; `default` is the list's own default, `expected`
-    the model a turn with no pick should run on while none was seen ('': not known)."""
+    The saved `current` is the model the last completed turn ran on, pick or no pick, else ''; `default` is the
+    list's own default, `expected` the model a turn with no pick should run on while none was seen ('': not known)."""
 
     def __init__(self, *args, account, **kwargs):
         super().__init__(*args, **kwargs)
@@ -101,26 +108,54 @@ class CodexModels(model_switch.ModelSwitch):
         return bool(self._pick(state) or self.pending(state)) and not self._listed()
 
     def failed(self, mid) -> bool:
-        """Whether `mid` is the last model a turn failed on or the account refused, with no pick in force since."""
+        """Whether `mid` is the last pick that did not take, or the model this account refused last."""
         state = self.state()
-        return bool(mid) and mid in (state.get("told"), state.get("turned_down")) and not (
-            state.get("wanted") or state.get("confirmed"))
+        return bool(mid) and mid in (state.get("turned_down"), "" if state.get("wanted") else state.get("told"))
+
+    def in_force(self, state: dict) -> str:
+        return in_force(state)
+
+    def keeping(self, option="", but="") -> str:
+        """The model later turns run on if the pick `but` does not take, as the notice names it: the last pick that
+        took, --model (`option`), the one an earlier notice named, else the one in use. '' while none was seen."""
+        now, state, listed = self.observed(), self.state(), self._listed()
+        usable = [m for m in (state.get("confirmed"), option, state.get("stay"), now)
+                  if m and m != but and (m == option or not listed or m in listed)]
+        return str(usable[0]) if now and usable else ""
+
+    def staying(self) -> str:
+        """The model the owner was told is kept after a pick that did not take, while Codex lists it."""
+        stay = str(self.state().get("stay") or "")
+        return stay if stay in self._listed() else ""
+
+    def settling(self, wanted: str, ran: str) -> dict:
+        if ran == wanted:
+            return dict(super().settling(wanted, ran), observed=wanted, stay="", expected="")
+        kept = self.state().get("confirmed")
+        return {"wanted": "", "confirmed": "" if kept == wanted else kept, "stay": "" if ran == kept else ran}
+
+    def moved(self, ran: str) -> None:
+        """Nothing to add: `ran_on` records every completed turn."""
+
+    def turn_down(self, refused: str) -> dict:
+        """What is saved when the account refused `refused`: that model goes, any other pick stays."""
+        state = self.state()
+        kept = {k: "" if state.get(k) == refused else state.get(k) or "" for k in ("wanted", "confirmed", "stay")}
+        return dict(kept, told=state.get("told") if kept["wanted"] else "", turned_down=refused)
 
     def stand_in(self, configured, on="") -> "str | None":
         """The model to name while the pick cannot be used, or when the thread is still `on` one that failed (it
-        keeps the last one named, so naming none could run on that again): after a failure the one the owner was
-        told is still in use, then `configured()`, the owner's own in Codex's config, else the list's default.
-        None when nothing listed fits or the config cannot be read: the owner's choice is not overridden unseen."""
-        listed, failed = self._listed(), self.failed(on)
-        if not (self.missing() or failed) or not listed:
+        keeps the last one named, so naming none could run on that again): `configured()`, the owner's own in
+        Codex's config, else the list's default, never one that failed. None when nothing listed fits or the config cannot
+        be read: the owner's choice is not overridden unseen."""
+        listed = self._listed()
+        if not (self.missing() or self.failed(on)) or not listed:
             return None
-        if failed and self.observed() != on and self.observed() in listed:
-            return self.observed()
         own = configured()
         if own is None:
             return None
         default = str(self.state().get("default") or "")
-        return next((mid for mid in (own, default) if mid in listed and not (failed and mid == on)), None)
+        return next((mid for mid in (own, default) if mid in listed and not self.failed(mid)), None)
 
     def expect(self, model) -> None:
         if str(self.state().get("expected") or "") != str(model or ""):
@@ -132,34 +167,35 @@ class CodexModels(model_switch.ModelSwitch):
             self.save(**{GONE: {"id": pick, "why": why, "told": False}})
 
     def _back(self) -> None:
-        """A pick Codex lists again is pending again: the next turn runs on it and says so, as for any pick."""
+        """A pick Codex lists again, after a turn ran without it, is pending again: the next turn runs on it and says
+        so, as for any pick. With a newer pick pending it is only kept."""
         state = self.state()
         gone = state.get(GONE) or {}
         if not gone or gone.get("id") == self.missing():
             return
         again = {}
-        if gone.get("id") == self._pick(state) != state.get("current"):
-            again = {"confirmed": "", "card": ""}
-            if not self.pending(state):
-                again.update(wanted=gone["id"], told="")
+        if gone.get("id") == self._pick(state) and gone.get("ran", gone["id"]) != gone["id"] and not self.pending(state):
+            again = {"confirmed": "", "card": "", "wanted": gone["id"], "told": ""}
         self.save(**{GONE: None}, **again)
 
-    def ran_on(self, ran: str) -> None:
+    def ran_on(self, ran: str, moved: bool = False) -> None:
+        """A turn completed on `ran` (`moved`: Codex put it there): the model in use, whatever is picked."""
         state = self.state()
-        if (state.get("current"), state.get("observed")) != (ran, ran):
-            self.save(current=ran, observed=ran)
+        now = {"current": ran, "observed": ran, "moved": moved, "expected": "",
+               "turned_down": "" if state.get("turned_down") == ran else state.get("turned_down") or ""}
+        if {k: state.get(k) for k in now} != now:
+            self.save(**now)
 
     def ran_without(self, ran: str, dm=None) -> None:
-        """After a turn that ran on no pick: `ran`, the model Codex reports, is the one in use. For a pick that
-        could not be used one notice is owed (`tell` sends it). `dm`: this turn's room when it is the owner's DM."""
-        if self.wanted():       # `tell` says what came of it
-            return
-        if ran or self.missing():
-            self.ran_on(ran)
-        if not self.missing():
+        """After a turn that ran on `ran` while the pick could not be used: one notice is owed (`tell` sends it).
+        `dm`: this turn's room when it is the owner's DM."""
+        if self.wanted() or not self.missing():       # `tell` says what came of a pick the turn ran with
             return
         self._mark(UNLISTED if self._listed() else UNCHECKED)
         state = self.state()
+        if state[GONE].get("ran") != ran:
+            self.save(**{GONE: dict(state[GONE], ran=ran)})
+            state = self.state()
         gone, room = state[GONE], state.get("asked_in") or dm
         if not gone.get("told") and room:
             owed = [o for o in state.get("untold") or [] if isinstance(o, dict)] if isinstance(state.get("untold"), list) else []
@@ -168,6 +204,12 @@ class CodexModels(model_switch.ModelSwitch):
                                       "key": uuid.uuid4().hex, "at": at}], **{GONE: dict(gone, told=True)})
 
     def parts(self, state, picked, ran, same, why=""):
+        now = self.observed()
+        if same and now and now != picked:
+            names = {m["id"]: m["name"] for m in self.offered(state)}
+            name = self.display(names, picked)
+            return "done", "Model: already %s" % name, "%s is already set. My last answer ran on %s. Nothing changed." % (
+                name, self.display(names, now)), ""
         if why not in (UNLISTED, UNCHECKED):
             return super().parts(state, picked, ran, same, why)
         names = {m["id"]: m["name"] for m in self.offered(state)}
@@ -181,7 +223,10 @@ class CodexModels(model_switch.ModelSwitch):
 
     def in_use(self, state: dict, names: dict) -> str:
         pick, now, expected = self.missing(), self.observed(), str(state.get("expected") or "")
-        said = super().in_use(state, names) if now and now != pick else ""
+        said, asks = super().in_use(state, names) if now and now != pick else "", in_force(state)
+        if said and asks not in ("", now) and not pick and not self.pending(state):
+            said = "My last answer ran on %s. %s" % (self.display(names, now), (
+                "Your pick is %s." if asks == self._pick(state) else "The next one asks for %s.") % self.display(names, asks))
         if not pick:
             return said or (EXPECTED % self.display(names, expected) if expected else NOT_SEEN)
         return (said and said + " ") + "Your pick, %s, isn't available now." % self.display(names, pick)
