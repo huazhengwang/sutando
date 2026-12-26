@@ -928,7 +928,8 @@ class Connector:
         if status not in ("completed", "failed"):
             return ""
         models, wanted, moved = self.models, self.models.wanted(), self.rerouted if status == "completed" else ""
-        kept = models.keeping(self.args.model, wanted) if wanted else ""      # read before this turn is recorded
+        # Read before this turn is recorded.
+        kept = models.keeping(self.configured_model, self.args.model, wanted) if wanted else ""
         if status == "completed":
             used = self.model_used()
             if used or models.missing():
@@ -939,7 +940,7 @@ class Connector:
             return models.tell(True, models.observed(), room, may_fail=owner)
         if wanted and status == "completed" and moved in ("", wanted):
             return models.tell(True, wanted, room, may_fail=owner)
-        kept = kept or models.keeping(self.args.model, coming)
+        kept = kept or models.keeping(self.configured_model, self.args.model, coming)
         now, names = models.observed(), {m["id"]: m["name"] for m in models.offered(models.state())}
         why = "" if now in ("", kept) else ("Codex ran your message on %s" if moved else "my last answer ran on %s") % (
             models.display(names, now))

@@ -7,6 +7,7 @@ server. Run:
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import queue
@@ -1349,13 +1350,14 @@ class ModelStatesTest(CardWorld, unittest.TestCase):
     OWN, DEFAULT, KEPT, NEW, ELSEWHERE = "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5", "gpt-5.2", "gpt-5.6-terra"
     NAMES = {OWN: "Stub Large", DEFAULT: "Stub Model", KEPT: "Stub 7", NEW: "Stub 8", ELSEWHERE: "Stub 5"}
     TOOK = "Switched. I'm now using Stub 8."
+    TURNS = 2
 
     def lost(kept, why=""):
         return "I could not switch to Stub 8%s. I'm still using %s. Send /model to try again." % (why, kept)
 
     def menu(name):
         return "%s isn't available on this account. Pick one it has." % name
-    MOVED = " (Codex ran your message on Stub 5)"
+    MOVED, LAST = " (Codex ran your message on Stub 5)", " (my last answer ran on Stub 5)"
     # (the pick, how the turn ends): the model in use, what else the page says, the notices, the next turn's model.
     CELLS = {
         ("none", "ran"): (OWN, {}, [], OWN),
@@ -1378,6 +1380,11 @@ class ModelStatesTest(CardWorld, unittest.TestCase):
         ("pending", "failed"): (KEPT, {"refused": NEW}, [lost("Stub 7")], KEPT),
         ("pending", "refused"): (KEPT, {}, [lost("Stub 7"), menu("Stub 8")], KEPT),
         ("pending", "account"): (NEW, {}, [TOOK], NEW),
+        ("moved, then pending", "ran"): (NEW, {}, [TOOK], NEW),
+        ("moved, then pending", "moved"): (ELSEWHERE, {"refused": NEW}, [lost("Stub Large", MOVED)], OWN),
+        ("moved, then pending", "failed"): (ELSEWHERE, {"refused": NEW}, [lost("Stub Large", LAST)], OWN),
+        ("moved, then pending", "refused"): (ELSEWHERE, {}, [lost("Stub Large", LAST), menu("Stub 8")], OWN),
+        ("moved, then pending", "account"): (NEW, {}, [TOOK], NEW),
         ("unavailable", "ran"): (OWN, {"unavailable": KEPT}, [], OWN),
         ("unavailable", "moved"): (ELSEWHERE, {"unavailable": KEPT}, [], OWN),
         ("unavailable", "failed"): (OWN, {"unavailable": KEPT}, [], OWN),
@@ -1420,6 +1427,9 @@ class ModelStatesTest(CardWorld, unittest.TestCase):
         self.codex("config-model", self.OWN)
         self.serve("task-0", "hi")
         self.at("first pending", "none")
+        self.serve("task-new", "/model " + self.NEW)
+        self.at("moved, then pending", "none")
+        self.serve("task-1", "[[move]] hi")
         self.serve("task-new", "/model " + self.NEW)
         self.at("settled", "none")
         self.serve("task-pick", "/model " + self.KEPT)
@@ -1500,6 +1510,11 @@ class ModelStatesTest(CardWorld, unittest.TestCase):
         self.assertIn("ran=" + self.KEPT, self.serve("task-10", "[[ran]] hi"))
         self.assertEqual(self.posted(), [])
 
+    def test_a_model_kept_after_a_failed_pick_is_not_said_to_be_next_once_it_is_unlisted(self):
+        state = {"current": self.ELSEWHERE, "moved": True, "stay": self.OWN, "available": [{"id": self.OWN}]}
+        self.assertEqual(cc.codex_models.in_force(state), self.OWN)
+        self.assertEqual(cc.codex_models.in_force(dict(state, available=[{"id": self.NEW}])), "")
+
     def test_a_guess_an_earlier_version_saved_is_cleared_at_start_though_no_list_can_be_read(self):
         self.at("guess")
         self.codex("models", "refuse")
@@ -1518,6 +1533,84 @@ class ModelStatesTest(CardWorld, unittest.TestCase):
         self.assertEqual(run_connector(self.work, once=1), 0)
         self.codex("models", self.KEPT)
         self.assertIn("ran=" + self.DEFAULT, self.serve("task-9", "[[ran]] hi", channel="!room:s.space", kind="room"))
+
+    def test_a_first_pick_codex_moves_leaves_the_models_a_turn_with_no_pick_is_given(self):
+        for config, after in ((self.OWN, self.OWN), ("", self.DEFAULT)):
+            with self.subTest(config=config):
+                self.at("first " + config)
+                self.codex("config-model", config)
+                self.serve("task-new", "/model " + self.NEW)
+                self.posted()
+                self.serve("task-1", "[[move]] hi")
+                self.assertEqual(self.said(), ["I could not switch to Stub 8%s. My next messages use %s. Send /model to "
+                                               "try again." % (self.MOVED, self.NAMES[after])])
+                self.assertIn("ran=" + after, self.serve("task-2", "[[ran]] hi"))
+
+    def test_in_every_sequence_the_next_turn_asks_for_the_model_last_named_and_never_for_one_codex_chose_or_the_account_refused(self):
+        """Every run of `TURNS` turns, each with or without a new pick before it, with and without a model in Codex's
+        config, after no turn, one that ran and one Codex moved. The state is kept in memory."""
+        self.at("sequences")
+        listed = [{"id": m, "displayName": n, "isDefault": m == self.DEFAULT} for m, n in self.NAMES.items()]
+        steps = list(itertools.product((None, self.KEPT, self.NEW, self.OWN), ("ran", "moved", "failed", "refused")))
+        checked = 0
+        for config, seen in itertools.product((self.OWN, ""), ("", "ran", "moved")):
+            for run in itertools.product(steps, repeat=self.TURNS):
+                c = self.in_memory(listed, config)
+                if seen:
+                    self.turn(c, seen)
+                for n, (pick, ends) in enumerate(run):
+                    picked = pick and pick != c.models.in_force(c.models.state())
+                    if picked:
+                        c.models.save(wanted=pick, asked_in=self.DM, told="", checked="")
+                        c.named = ""
+                    asked = self.turn(c, ends)
+                    trace = (config, seen, run[:n + 1])
+                    self.assertNotEqual(asked, self.ELSEWHERE, trace)
+                    if ends != "ran" and picked:
+                        self.assertNotEqual(c.models.state().get("confirmed"), pick, trace)
+                    if not c.models.wanted():
+                        self.assertNotIn(c.turn_model(None), (c.models.state().get("turned_down") or "-",), trace)
+                    after = c.turn_model(None) or c.thread_on()
+                    self.assertNotEqual(after, self.ELSEWHERE, trace)
+                    if c.named and not c.models.wanted():
+                        self.assertEqual(after, c.named, trace)
+                    checked += 1
+        self.assertEqual(checked, 6 * 16 ** self.TURNS * self.TURNS)
+
+    def in_memory(self, listed, config):
+        args = cc.build_parser().parse_args(["--work", str(self.work)])
+        args.state, args.bridge_state = str(self.work / "state"), str(self.bridge)
+        c, state = cc.Connector(FakeRpc, args, note="n"), {}
+        c.signin_account, c.thread_id, c.named = "a", "th", ""
+        c.thread_models = {"th": config or self.DEFAULT}
+        c.rpc = mock.Mock(request=lambda method, *a, **k: {"config": {"model": config}} if method == "config/read"
+                          else {"data": listed})
+        c.models.state, c.models.save = lambda: dict(state), state.update
+
+        def shown(room, card, *a):
+            said = re.search(r"(?:still using|next messages use|now using) (.+?)[.] ?(?:Send|$)", card[1]["text"])
+            c.named = next((m for m, name in self.NAMES.items() if said and name == said[1]), c.named)
+            return True
+        c.models.post = shown
+        c.list_models()
+        return c
+
+    def turn(self, c, ends):
+        """One turn of the owner's that ends as `ends`; the model it asked for."""
+        model = c.turn_ran_on = c.turn_model(None)
+        if model:
+            c.named_models["th"] = model
+        asked, c.turn_worked = c.thread_on(), False
+        c.rerouted = self.ELSEWHERE if ends == "moved" else ""
+        if not c.rerouted:
+            c.thread_models["th"] = asked
+        status = "completed" if ends in ("ran", "moved") else "failed"
+        c.tell_model(status, None, self.DM, True, True)
+        if ends == "refused":
+            c.models.save(**c.models.turn_down(asked))
+            if c.named == asked:
+                c.named = ""
+        return asked
 
     def test_a_model_is_expected_only_until_one_was_seen_and_never_the_one_that_failed(self):
         self.at("expected")

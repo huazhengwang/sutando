@@ -196,6 +196,10 @@ class ModelSwitch:
                                 text=text, buttons=buttons, expires_at_ms=int((time.time() + issued_cards.TTL_S) * 1000),
                                 **waits)
 
+    def stays(self, state, ran) -> str:
+        """The words for the model kept after a pick that did not take."""
+        return "I'm still using %s."
+
     def parts(self, state, picked, ran, same, why=""):
         """(kind, body, text, status) of the card after a pick; `why`, one short clause, says why a pick
         did not take."""
@@ -209,8 +213,8 @@ class ModelSwitch:
             return "done", "Model: now %s" % name, "Switched. I'm now using %s." % name, "Switched"
         reason = " (%s)" % why if why else ""
         return ("error", "Model: could not switch to %s" % name,
-                "I could not switch to %s%s. I'm still using %s. Send /model to try again."
-                % (name, reason, self.display(names, ran, "my default model")), "")
+                "I could not switch to %s%s. %s Send /model to try again."
+                % (name, reason, self.stays(state, ran) % self.display(names, ran, "my default model")), "")
 
     def usable(self) -> bool:
         """Whether a card can reach the room: the agent's own bridge keeps a state dir (made at install).

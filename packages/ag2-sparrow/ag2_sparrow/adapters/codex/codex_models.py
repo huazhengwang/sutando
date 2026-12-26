@@ -30,8 +30,10 @@ def read_for(state: dict, account) -> bool:
 
 def in_force(state: dict) -> str:
     """The model the next turn asks for: the pick, else the last one that took, else the one a notice said is kept
-    (`stay`); with none, the model in use unless Codex moved the turn to it."""
-    return str(state.get("wanted") or state.get("confirmed") or state.get("stay")
+    (`stay`) while it is listed; with none, the model in use unless Codex moved the turn to it."""
+    stay, listed = state.get("stay"), state.get("available")
+    kept = stay in [m.get("id") for m in listed if isinstance(m, dict)] if isinstance(listed, list) else False
+    return str(state.get("wanted") or state.get("confirmed") or (stay if kept else "")
                or ("" if state.get("moved") else state.get("current")) or "")
 
 
@@ -115,13 +117,27 @@ class CodexModels(model_switch.ModelSwitch):
     def in_force(self, state: dict) -> str:
         return in_force(state)
 
-    def keeping(self, option="", but="") -> str:
+    def steady(self, state: dict) -> str:
+        """The last model a turn ran on without Codex moving it there."""
+        return str(state.get("before") or "") if state.get("moved") else self.observed()
+
+    def keeping(self, configured, option="", but="") -> str:
         """The model later turns run on if the pick `but` does not take, as the notice names it: the last pick that
-        took, --model (`option`), the one an earlier notice named, else the one in use. '' while none was seen."""
-        now, state, listed = self.observed(), self.state(), self._listed()
-        usable = [m for m in (state.get("confirmed"), option, state.get("stay"), now)
+        took, --model (`option`), the one an earlier notice named, the last one a turn ran on unmoved, else what a
+        turn with no pick is given (`fallback`). '' while no turn was seen, or when that cannot be told."""
+        state, listed = self.state(), self._listed()
+        if not self.observed():
+            return ""
+        steady = self.steady(state)
+        usable = [m for m in (state.get("confirmed"), option, state.get("stay"),
+                              "" if steady == state.get("turned_down") else steady)
                   if m and m != but and (m == option or not listed or m in listed)]
-        return str(usable[0]) if now and usable else ""
+        return str(usable[0]) if usable else self.fallback(configured, but) or ""
+
+    def stays(self, state, ran) -> str:
+        if ran and ran not in (state.get("confirmed"), self.steady(state), state.get("current")):
+            return "My next messages use %s."
+        return super().stays(state, ran)
 
     def staying(self) -> str:
         """The model the owner was told is kept after a pick that did not take, while Codex lists it."""
@@ -148,14 +164,15 @@ class CodexModels(model_switch.ModelSwitch):
         keeps the last one named, so naming none could run on that again): `configured()`, the owner's own in
         Codex's config, else the list's default, never one that failed. None when nothing listed fits or the config cannot
         be read: the owner's choice is not overridden unseen."""
+        return self.fallback(configured) if self.missing() or self.failed(on) else None
+
+    def fallback(self, configured, but="") -> "str | None":
         listed = self._listed()
-        if not (self.missing() or self.failed(on)) or not listed:
-            return None
-        own = configured()
+        own = configured() if listed else None
         if own is None:
             return None
         default = str(self.state().get("default") or "")
-        return next((mid for mid in (own, default) if mid in listed and not self.failed(mid)), None)
+        return next((mid for mid in (own, default) if mid in listed and mid != but and not self.failed(mid)), None)
 
     def expect(self, model) -> None:
         if str(self.state().get("expected") or "") != str(model or ""):
@@ -181,7 +198,7 @@ class CodexModels(model_switch.ModelSwitch):
     def ran_on(self, ran: str, moved: bool = False) -> None:
         """A turn completed on `ran` (`moved`: Codex put it there): the model in use, whatever is picked."""
         state = self.state()
-        now = {"current": ran, "observed": ran, "moved": moved, "expected": "",
+        now = {"current": ran, "observed": ran, "moved": moved, "before": self.steady(state) if moved else "", "expected": "",
                "turned_down": "" if state.get("turned_down") == ran else state.get("turned_down") or ""}
         if {k: state.get(k) for k in now} != now:
             self.save(**now)
