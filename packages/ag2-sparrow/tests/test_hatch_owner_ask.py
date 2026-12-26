@@ -21,13 +21,25 @@ sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
+import ssl  # noqa: E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ag2_sparrow import agent_actions, task_hold  # noqa: E402
-from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, task_fields  # noqa: E402
+from ag2_sparrow import agent_actions, mcp_auth, task_hold, watched_tasks  # noqa: E402
+from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, still_open, task_fields  # noqa: E402
+
+# Every request here goes over plain http to this machine, yet each builds a TLS context and reads the system's
+# certificates into it. One context serves them all; and a stopped server is not waited for by the half second.
+_CONTEXT, STOP_S = ssl.create_default_context(), 0.01
+
+
+def setUpModule():
+    unittest.enterModuleContext(mock.patch.object(ssl, "_create_default_https_context", lambda *a, **k: _CONTEXT))
+
 
 AGENT, OWNER, ASKER = "@muse.agent:example.org", "@owner:example.org", "@dot.agent:example.org"
 ROOM, DM = "!room:example.org", "!dm:example.org"
 REAL_HOLD = owner_ask._dm_hold
+REAL_DM_ROOM = runtime_text.owner_dm_room
 TID, ANSWER = "task-1784700000001", "task-1784700000009"
 PROPOSAL = "I'd do this.\n\nPost in Design: “Ship it on Friday.”"
 
@@ -36,8 +48,12 @@ class Space:
     def __init__(self):
         self.questions, self.operations, self.calls = {}, {}, []
         self.fail, self.owner, self.actor = [], OWNER, AGENT
-        self.members = [AGENT, OWNER]
+        self.members, self.name = [AGENT, OWNER], "Muse Agent"
         self.safe_refuses = self.lookup = self.no_messages = False
+        self.cut_questions, self.cut_action = False, ""
+        self.steps = None  # agent.setup.steps' result, or None while it cannot be read
+        self.full = False  # the owner has no place left for one more card
+        self.posted, self.after_post = [], []  # the cards in the DM; what the next asks are answered with once done
         space = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -66,14 +82,25 @@ class Space:
                     self._send(space.fail.pop(0), {})
                     return None
                 ok, env = space.tool(params["name"], params["arguments"])
-                return self._send(200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": env, "isError": not ok}})
+                if params["arguments"].get("action") == space.cut_action:  # done here, and the answer cut mid-chunk
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"100\r\n{\"jsonrpc")
+                    return None
+                answer = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": env, "isError": not ok}}
+                if params["arguments"].get("action") == "room.question.ask" and space.after_post:
+                    return self._send(*space.after_post.pop(0))
+                return self._send(200, answer)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(STOP_S,), daemon=True).start()
 
     def tool(self, name, a):
         if name == "ag2.whoami":
-            return True, {"actor": {"id": self.actor}, "delegation": None, "runtime": {"id": self.actor, "owner_id": self.owner}}
+            return True, {"actor": {"id": self.actor, "display_name": self.name}, "delegation": None, "runtime": {"id": self.actor, "owner_id": self.owner}}
+        if name == "agent.setup.steps":
+            return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.steps is None else (True, {"result": self.steps})
         if name == "operation.inspect":
             found = self.operations.get(a["operation_id"])
             return (True, {"operation": {
@@ -87,6 +114,8 @@ class Space:
                 True, {"result": {"members": [{"user_id": m, "display_name": ""} for m in self.members]}})
         if name == "room.action.read":
             q = self.questions[a["arguments"]["question_id"]]
+            if self.cut_questions:
+                return False, {"code": "UPSTREAM_UNAVAILABLE"}
             return True, {"result": {"room_id": q["room_id"], "question": q}}
         if a["action"] == "room.message.send":
             return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.no_messages else (True, {"result": {"event_id": "$m"}})
@@ -96,12 +125,18 @@ class Space:
         known = self.operations.get(a["operation_id"])
         if known and known[0] != words:
             return False, {"code": "CONFLICT", "message": "operation_id is already bound to another request"}
+        if not known and self.full:
+            return False, {"code": "RATE_LIMITED", "error_code": "open_question_limit", "status": 429, "details": {
+                "reason": "open_question_limit", "limit": 10, "next_place_at": self.full if isinstance(self.full, str) else None,
+                "open_questions": [{"question_id": "q_x", "room_id": DM}]}}
         if not known:
             qid = f"q_{len(self.questions) + 1}"
             self.questions[qid] = {**a["arguments"], "question_id": qid, "room_id": a["room_id"], "status": "pending",
                                    "created_by": self.actor, "accepted_answers": []}
             self.operations[a["operation_id"]] = known = (words, qid)
-        return True, {"result": {"question_id": known[1], "event_id": "$card"}}
+            self.posted.append(qid)
+        # As the server does: a repeat gives the stored answer of the first call, whatever the owner did since.
+        return True, {"result": {"question_id": known[1], "event_id": "$card", "status": "pending"}}
 
     def answer(self, option, by=OWNER, qid="q_1"):
         self.questions[qid].update(status="answered", accepted_answers=[
@@ -187,6 +222,59 @@ class Asking(Base):
         self.assertIn("already held", self.hold("Something else")[1])
         self.assertEqual(len(self.space.asks()), 1)
 
+    def test_nobody_is_asked_or_told_about_a_message_that_was_only_read(self):
+        path = self.tasks / f"{TID}.txt"
+        ordinary = path.read_text()
+        mark = watched_tasks.mark_path(self.state, TID)
+        mark.parent.mkdir()
+        for facts, marked in (("watch_mode: observe\nwatched_for: @earlier:example.org\n", False), ("watch_mode: observe\n", False),
+                              ("room_watch: observe\nsender_may_ask: false\n", False), ("", True)):
+            path.write_text(ordinary.replace("access_tier:", facts + "access_tier:"))
+            mark.write_text("{}") if marked else None
+            for ask in (True, False):
+                with self.subTest(facts=facts, marked=marked, ask=ask):
+                    code, said = self.hold(ask=ask)
+                    self.assertEqual((code, "only sent to you to read" in said), (cli.REPLY_NOT_POSTED, True), said)
+                    self.assertEqual((self.space.calls, list(self.results.glob("proactive-*"))), ([], []))
+                    # A card an earlier version began is not sent again by a sweep either.
+                    task_hold.write_ask(self.results, TID, {"state": "sending", "operation_id": f"hold-{TID}", "room": DM, "agent": AGENT,
+                                                            "owner": OWNER, "prompt": "p", "at": 1.0})
+                    with self.assertRaises(owner_ask.NotAsked):
+                        owner_ask.ensure(self.cfg, self.results, TID, {}, DM)
+                    self.assertEqual((self.space.calls, self.record()), ([], None))
+        task_hold.write_ask(self.results, TID, {"state": "sending", "operation_id": f"hold-{TID}", "room": DM, "agent": AGENT, "owner": OWNER,
+                                                "prompt": "p", "at": time.time() - 100, "card": owner_ask.NO_ROOM})
+        task_hold.place(self.results, TID)
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.assertEqual((self.space.calls, self.said(), self.record()), ([], None, None), "nor by a later try")
+        task_hold.release(self.results, TID)
+        mark.unlink()
+        path.write_text(ordinary)
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED, "an ordinary one is asked as before")
+
+    def test_a_message_that_cannot_be_read_is_never_called_one_that_was_only_read(self):
+        path = self.tasks / f"{TID}.txt"
+        whole = path.read_text()
+        path.write_text("")
+        for ask in (True, False):
+            code, said = self.hold(ask=ask)
+            self.assertEqual((code, self.space.calls, list(self.results.glob("proactive-*"))), (cli.REPLY_NOT_POSTED, [], []))
+            self.assertIn("isn't certain whether this message was addressed to you", said)
+            self.assertIn("answer it", said)
+            self.assertNotIn("[no-send]", said)
+            self.assertNotIn("only sent to you", said)
+        self.assertIsNone(self.said(), "not closed")
+        # The record of a card that may stand is kept, and its send is tried again once the file can be read.
+        sending = {"state": "sending", "operation_id": f"hold-{TID}", "room": DM, "agent": AGENT, "owner": OWNER, "prompt": "p", "at": 1.0}
+        task_hold.write_ask(self.results, TID, sending)
+        with self.assertRaises(agent_actions.ActionError) as told:
+            owner_ask.ensure(self.cfg, self.results, TID, {}, DM)
+        self.assertTrue(told.exception.transient)
+        self.assertEqual((self.space.calls, self.record()["state"], self.said()), ([], "sending", None))
+        path.write_text(whole)
+        self.assertEqual(owner_ask.ensure(self.cfg, self.results, TID, {}, DM)["state"], "open")
+
     def test_without_the_agents_words_the_card_still_says_who_asked_for_what(self):
         self.assertEqual(self.hold(ask=False)[0], cli.REPLY_POSTED)
         self.assertTrue(self.space.asks()[0]["arguments"]["prompt"].startswith(owner_ask.NO_PROPOSAL))
@@ -224,7 +312,7 @@ class Asking(Base):
         def refused():
             self.space.tool = lambda name, a: (False, {"code": "FORBIDDEN"}) if "execute" in name else Space.tool(
                 self.space, name, a)
-        cases = ((no_dm, "I have no direct chat with them"),
+        cases = ((no_dm, "I couldn't look up our direct chat just now"),
                  (lambda: setattr(self, "held", "not private"), "I can't confirm that our direct chat is private"),
                  (lambda: setattr(self.space, "owner", ""), "I can't tell who my owner is"),
                  (lambda: setattr(self.space, "actor", ASKER), "signed in here as another agent"),
@@ -241,11 +329,538 @@ class Asking(Base):
                 self.assertIsNone(task_hold.read(self.results, tid))
                 self.assertIsNone(task_hold.read_ask(self.results, tid))
 
+    def from_empty(self, row, steps, members=(AGENT, OWNER), tid=TID, identity=lambda: AGENT):
+        """hold with nothing about the DM on disk, as after a fresh install: the relay's row and MCP's setup answer
+        as given (None: cannot be read), and the real check before the send. (exit, what it printed, the log)"""
+        from ag2_sparrow import remote_gateway_bridge as bridge
+
+        def relay(method, path, body=None, **k):
+            if path.startswith("/v1/agents"):
+                if row is None:
+                    raise json.JSONDecodeError("Unterminated string", "", 0)
+                return {"agents": [row]}
+            if members is None:
+                raise TimeoutError("no such room")
+            return {"members": [{"user_id": m} for m in members]}
+        self.assertEqual(list(self.state.glob("owner-routing*")), [])
+        self.space.steps, self.space.members = steps, members and list(members)
+        log = self.state / "bridge.log"
+        log.unlink(missing_ok=True)
+        with mock.patch.object(runtime_text, "owner_dm_room", REAL_DM_ROOM), mock.patch.object(owner_ask, "_dm_hold", REAL_HOLD), \
+                mock.patch.dict(os.environ), mock.patch.object(bridge, "_req", relay), \
+                mock.patch.object(bridge, "_reenroll_identity", identity), \
+                mock.patch.object(bridge, "_LOG_DIR", self.state), mock.patch.object(bridge, "_LOG_FILE", log):
+            code, said = self.hold(tid=tid)
+        return code, said, log.read_text() if log.exists() else ""
+
+    ROW = {"id": AGENT, "owner": OWNER, "owner_dm_room": DM}
+    STEPS = {"agent_mxid": AGENT, "owner_dm_room": DM}
+
+    def test_with_nothing_read_yet_the_dm_is_looked_up_and_the_card_goes_there(self):
+        for n, (name, row, steps, road) in enumerate((
+                ("the relay names it", self.ROW, None, "over the relay: found"),
+                ("the relay cannot be read", None, self.STEPS, "over MCP: found"),
+                ("its list has no row for this agent", {**self.ROW, "id": ASKER}, self.STEPS, None))):
+            with self.subTest(name):
+                self.space.questions.clear()
+                self.space.operations.clear()
+                self.space.calls.clear()
+                tid = f"task-178470000010{n}"
+                self.task(tid, ASKER, ROOM, "Do it", tier="team")
+                code, said, log = self.from_empty(row, steps, tid=tid)
+                if road is None:  # found over MCP, but a registry that names nobody for this agent holds the card
+                    self.assertEqual((code, self.space.asks()), (cli.REPLY_NOT_POSTED, []), said)
+                    self.assertIn("I can't confirm that our direct chat is private", self.said(tid))
+                    continue
+                self.assertEqual(code, cli.REPLY_POSTED, said)
+                self.assertEqual([a["room_id"] for a in self.space.asks()], [DM])
+                self.assertIn(road, log)
+                for secret in (DM, OWNER, AGENT, "relay-secret"):
+                    self.assertNotIn(secret, log)
+
+    def test_a_dm_looked_up_gets_no_card_unless_exactly_the_two_are_in_it(self):
+        for n, members in enumerate(((AGENT, OWNER, ASKER), (AGENT,))):
+            for m, row in enumerate((self.ROW, None)):
+                with self.subTest(members=members, row=row):
+                    tid = f"task-178470000020{n}{m}"
+                    self.task(tid, ASKER, ROOM, "Do it", tier="team")
+                    self.assertEqual(self.from_empty(row, self.STEPS, members, tid)[0], cli.REPLY_NOT_POSTED)
+                    self.assertEqual(self.space.asks(), [])
+                    self.assertIn("I can't confirm that our direct chat is private", self.said(tid))
+
+    def test_it_says_that_it_could_not_look_or_that_there_is_none_whichever_is_true(self):
+        none = {"owner_dm_room": None}
+        cut, no_chat = "I couldn't look up our direct chat just now", "I have no direct chat with them"
+        broken = "I couldn't look up our direct chat: the answer arrived incomplete"
+        for n, (row, steps, words, logged) in enumerate((
+                (None, None, broken, "over the relay: not read (JSONDecodeError"), ({**self.ROW, **none}, None, cut, "over the relay: names none; over MCP: not read"),
+                (None, {**self.STEPS, "agent_mxid": ASKER}, broken, "over MCP: no answer about this agent"),
+                ({**self.ROW, "owner_dm_room": "not a room"}, {**self.STEPS, **none}, broken, "over the relay: names no usable room; over MCP: names none"),
+                ({**self.ROW, "owner_dm_room": DM[:-3] + ":"}, {**self.STEPS, **none}, broken, "names no usable room"),
+                ({**self.ROW, "owner_dm_room": "!dm:elsewhere.org"}, {**self.STEPS, **none}, broken, "names no usable room"),
+                ({"id": AGENT, "owner": OWNER}, {**self.STEPS, **none}, broken, "names no usable room"),
+                ({**self.ROW, **none}, {**self.STEPS, "owner_dm_room": 7}, broken, "over MCP: names no usable room"),
+                *(({**self.ROW, "owner_dm_room": bad}, {**self.STEPS, **none}, broken, "over the relay: names no usable room")
+                  for bad in (0, False, [], {})),
+                ({**self.ROW, "owner_dm_room": ""}, {**self.STEPS, **none}, no_chat, "over the relay: names none; over MCP: names none"),
+                ({**self.ROW, **none}, {**self.STEPS, **none}, no_chat, "over the relay: names none; over MCP: names none"))):
+            with self.subTest(words, row=row, steps=steps):
+                tid = f"task-17847000003{n:02d}"
+                self.task(tid, ASKER, ROOM, "Do it", tier="team")
+                code, said, log = self.from_empty(row, steps, tid=tid)
+                self.assertEqual((code, self.space.asks()), (cli.REPLY_NOT_POSTED, []))
+                self.assertIn(words, self.said(tid))
+                self.assertIn(logged, log)
+                self.assertEqual(log.count("owner DM:"), 1 if words == no_chat else owner_ask.TRIES)
+                self.assertIsNone(task_hold.read_ask(self.results, tid), "a repeat may ask again")
+
+    def test_a_room_id_with_no_server_part_is_used_once_its_members_are_proven(self):
+        room = "!" + "Ab3_-" * 8 + "xyz"
+        code, said, log = self.from_empty({**self.ROW, "owner_dm_room": room}, None)
+        self.assertEqual(code, cli.REPLY_POSTED, said)
+        self.assertEqual([a["room_id"] for a in self.space.asks()], [room])
+        self.assertNotIn(room, log)
+
+    def test_the_front_of_a_cut_room_id_is_an_incomplete_answer(self):
+        whole = "!" + "Ab3_-" * 8 + "xyz"
+        for n, cut in enumerate((DM.partition(":")[0], "!YgTmkMDsPnbqTChVLf", whole[:-1], whole + "a")):
+            with self.subTest(cut):
+                tid = f"task-178470000040{n}"
+                self.task(tid, ASKER, ROOM, "Do it", tier="team")
+                code, _said, log = self.from_empty({**self.ROW, "owner_dm_room": cut}, {**self.STEPS, "owner_dm_room": None}, tid=tid)
+                self.assertEqual((code, self.space.asks()), (cli.REPLY_NOT_POSTED, []))
+                self.assertIn("the answer arrived incomplete", self.said(tid))
+                self.assertIn("over the relay: names no usable room", log)
+                self.assertIsNone(task_hold.read_ask(self.results, tid), "a repeat looks the chat up afresh")
+
+    def test_a_room_id_that_is_a_secret_or_a_piece_of_one_is_never_taken(self):
+        from ag2_sparrow import diagnostics, gateway_instance
+        # Only these stand for the registered secrets: the real registry is shared by every test here.
+        secret = "sk7" * 16
+        with mock.patch.object(diagnostics, "REGISTRY", type(diagnostics.REGISTRY)()):
+            diagnostics.register_secret(secret)
+            diagnostics.register_secret("Qw9" * 8)
+            for room in ("!" + secret[:43], "!" + "Qw9" * 8 + "a" * 19):
+                with self.subTest(room):
+                    self.assertRegex(room, gateway_instance.SERVERLESS_ROOM_RE)
+                    self.assertEqual(gateway_instance.owner_room_candidate(room, AGENT), "")
+            whole = "!" + "Ab3_-" * 8 + "xyz"
+            # A whole id that only holds a secret somewhere is refused too.
+            with mock.patch.object(diagnostics, "holds_or_is_piece", lambda _text: False), \
+                    mock.patch.object(diagnostics, "contains_secret", lambda text: text == whole):
+                self.assertEqual(gateway_instance.owner_room_candidate(whole, AGENT), "")
+            self.assertEqual(gateway_instance.owner_room_candidate(whole, AGENT), whole)
+
+    def test_a_token_of_another_agent_looks_nothing_up_and_sends_nothing(self):
+        code, _said, log = self.from_empty(self.ROW, self.STEPS, identity=lambda: ASKER)
+        self.assertEqual((code, self.space.asks(), log), (cli.REPLY_NOT_POSTED, [], ""))
+        self.assertIn("I'm signed in here as another agent", self.said())
+
+    def test_a_token_that_became_another_agents_before_the_send_sends_nothing(self):
+        seen = []
+
+        def identity():
+            seen.append(1)
+            return AGENT if len(seen) == 1 else ASKER       # the lookup still ran as this agent
+        code, _said, log = self.from_empty(self.ROW, self.STEPS, identity=identity)
+        self.assertEqual((code, self.space.asks()), (cli.REPLY_NOT_POSTED, []))
+        self.assertIn("owner DM: Sparrow had read none; over the relay: found", log)
+        self.assertIn("I can't confirm that our direct chat is private", self.said())
+
+    def test_a_dm_sparrow_has_read_is_used_without_asking_again(self):
+        self.hold()
+        self.assertNotIn("agent.setup.steps", [n for n, _a in self.space.calls])
+
+    def test_a_card_whose_answer_was_cut_is_unknown_and_sent_once(self):
+        self.space.cut_action = "room.question.ask"
+        code, said = self.hold()
+        self.assertNotIn("Traceback", said)
+        self.assertIn("whether your owner got the card is unknown", said)
+        self.assertEqual((code, self.record()["state"]), (cli.REPLY_POSTED, "sending"))
+        self.space.cut_action = ""
+        self.space.answer("approve")
+        with mock.patch.object(owner_ask, "RETRY_AFTER_S", -1):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.assertEqual((self.record()["state"], len(self.space.questions)), ("approved", 1))
+
+    def test_one_failed_answer_to_who_am_i_turns_nobody_away(self):
+        real = Space.tool
+        failures = [(code, (False, {"code": code})) for code in ("UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND", "INVALID_INPUT", "INTERNAL")]
+        for name, answer in (*failures, ("an answer without a result", (True, {}))):
+            for times in (1, 99):
+                with self.subTest(name, times=times):
+                    self.setUp()
+                    left = iter(range(times))
+                    self.space.tool = lambda n, a, answer=answer, left=left: answer if n == "ag2.whoami" and next(left, None) is not None \
+                        else real(self.space, n, a)
+                    code, said = self.hold()
+                    if times == 1:
+                        self.assertEqual((code, self.record()["state"], self.said()), (cli.REPLY_POSTED, "open", None), said)
+                    self.assertNotIn("another agent", (self.said() or "") + said)
+                    if times > 1 and answer[0]:
+                        self.assertEqual((code, self.said()), (cli.REPLY_UNCONFIRMED, None))
+                        self.assertIn("not asked yet", said)
+
+    @contextlib.contextmanager
+    def signed_out(self, how):
+        """The server refuses the sign-in: over HTTP, at the token exchange, as a tool's answer, or there is no token."""
+        with contextlib.ExitStack() as st:
+            if how == "no token":
+                st.enter_context(mock.patch.object(agent_actions, "for_environ", return_value=None))
+            elif how == "UNAUTHORIZED":
+                st.enter_context(mock.patch.object(self.space, "tool", lambda n, a: (False, {"code": "UNAUTHORIZED"}), create=True))
+            elif how.startswith("mint"):
+                refused = agent_actions.mcp_auth.McpAuthError("refused", int(how[-3:]))
+                st.enter_context(mock.patch.object(agent_actions.mcp_auth, "mint", side_effect=refused))
+            else:
+                st.enter_context(mock.patch.object(self.space, "fail", [int(how)] * 999))
+            yield
+
+    SIGNED_OUT = ("no token", "401", "403", "mint 401", "mint 403", "UNAUTHORIZED")
+
+    def refused_for(self, seconds, connected=True):
+        """One keepawake run after the sign-in was refused for `seconds`."""
+        record = self.record()
+        if "refused_at" in record:
+            task_hold.write_ask(self.results, TID, {**record, "refused_s": seconds, "refused_at": time.time(), "replayed_at": 0})
+        code = cli.SPARROW_OK if connected else cli.SPARROW_OK + 1
+        with mock.patch.object(cli, "check_sparrow", lambda *a, **k: (code, "")):
+            return self.later(owner_ask.RETRY_AFTER_S + 1)
+
+    def lines_about(self, words):
+        return [p.read_text() for p in self.results.glob("proactive-*.txt") if words in p.read_text()]
+
+    def test_no_sign_in_at_a_repeat_closes_nothing_and_a_yes_given_meanwhile_counts(self):
+        for how in self.SIGNED_OUT[:5]:
+            with self.subTest(how):
+                self.setUp()
+                self.lose_answers(owner_ask.TRIES)
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                task_hold.release(self.results, TID)
+                with self.signed_out(how):
+                    self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                    self.later(owner_ask.RETRY_AFTER_S + 1)
+                self.assertEqual((self.record()["state"], self.said()), ("sending", None))
+                self.assertIn("refused_at", self.record())
+                self.assertIsNotNone(task_hold.read(self.results, TID))
+                self.space.answer("approve")
+                self.later(owner_ask.RETRY_AFTER_S + 1)
+                self.assertEqual((self.record()["state"], self.space.posted), ("approved", ["q_1"]))
+                self.assertNotIn("refused_at", self.record())
+
+    def test_a_lasting_refusal_is_told_once_to_the_asker_and_once_to_the_owner_and_nothing_closes(self):
+        for how in self.SIGNED_OUT:
+            with self.subTest(how):
+                self.setUp()
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                with self.signed_out(how):
+                    self.refused_for(0)
+                    self.refused_for(owner_ask.REFUSED_TOLD_S - 60)
+                    self.assertEqual((self.lines_about(still_open.OVERDUE_LINE), self.lines_about(owner_ask.OWNER_REFUSED)), ([], []))
+                    for _ in range(3):
+                        self.refused_for(owner_ask.REFUSED_TOLD_S + 60)
+                asker, = self.lines_about(still_open.OVERDUE_LINE)
+                self.assertEqual(asker, f"[channel: {ROOM}]\n{ASKER} {still_open.OVERDUE_LINE}\n")
+                self.assertEqual(self.lines_about(owner_ask.OWNER_REFUSED), [owner_ask.OWNER_REFUSED + "\n"], "to the owner's DM")
+                self.assertEqual((self.record()["state"], self.said()), ("open", None))
+                self.space.answer("approve")
+                self.later(0)
+                self.assertEqual(self.record()["state"], "approved")
+
+    def test_the_owner_hears_once_for_all_cards_and_again_only_after_it_worked(self):
+        second = "task-1784700000002"
+        self.task(second, ASKER, ROOM, "Something else", tier="team")
+        for tid in (TID, second):
+            self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
+
+        def refused_run(seconds):
+            with self.signed_out("401"), mock.patch.object(cli, "check_sparrow", lambda *a, **k: (cli.SPARROW_OK, "")):
+                owner_ask.sweep(self.cfg, self.results, self.tasks)
+                for tid in (TID, second):
+                    task_hold.write_ask(self.results, tid, {**task_hold.read_ask(self.results, tid), "refused_s": seconds})
+                owner_ask.sweep(self.cfg, self.results, self.tasks)
+        refused_run(4000)
+        refused_run(4000)
+        self.assertEqual((len(self.lines_about(owner_ask.OWNER_REFUSED)), len(self.lines_about(still_open.OVERDUE_LINE))), (1, 2))
+        owner_ask.sweep(self.cfg, self.results, self.tasks)
+        refused_run(3700)
+        self.assertEqual((len(self.lines_about(owner_ask.OWNER_REFUSED)), len(self.lines_about(still_open.OVERDUE_LINE))), (2, 2))
+
+    def test_the_owners_line_waits_for_a_listener_that_can_send_it(self):
+        self.hold()
+        with self.signed_out("401"):
+            self.refused_for(0)
+            self.refused_for(owner_ask.REFUSED_TOLD_S + 60, connected=False)
+            self.assertEqual((len(self.lines_about(still_open.OVERDUE_LINE)), self.lines_about(owner_ask.OWNER_REFUSED)), (1, []))
+            self.refused_for(owner_ask.REFUSED_TOLD_S + 60)
+        self.assertEqual((len(self.lines_about(still_open.OVERDUE_LINE)), len(self.lines_about(owner_ask.OWNER_REFUSED))), (1, 1))
+
+    def test_nobody_is_told_of_a_refusal_for_a_message_that_was_only_read_or_cannot_be_read(self):
+        path = self.tasks / f"{TID}.txt"
+        whole = path.read_text()
+        for now in (whole.replace("access_tier:", "watch_mode: observe\naccess_tier:"), ""):
+            with self.subTest(now[:20]):
+                path.write_text(whole)
+                self.setUp()
+                path = self.tasks / f"{TID}.txt"
+                self.hold()
+                path.write_text(now)
+                with self.signed_out("401"):
+                    self.refused_for(0)
+                    self.refused_for(owner_ask.REFUSED_TOLD_S + 60)
+                self.assertEqual((self.lines_about(still_open.OVERDUE_LINE), self.lines_about(owner_ask.OWNER_REFUSED)), ([], []))
+
+    def test_an_owner_who_asked_themself_gets_only_the_owners_line(self):
+        self.task(TID, OWNER, ROOM, "Do it")
+        self.hold()
+        with self.signed_out("403"):
+            self.refused_for(0)
+            self.refused_for(owner_ask.REFUSED_TOLD_S + 60)
+        self.assertEqual((self.lines_about(still_open.OVERDUE_LINE), len(self.lines_about(owner_ask.OWNER_REFUSED))), ([], 1))
+
+    def test_a_server_that_is_only_away_tells_nobody_about_the_sign_in(self):
+        self.hold()
+        with self.signed_out("503"):
+            self.refused_for(0)
+            self.refused_for(owner_ask.REFUSED_TOLD_S + 60)
+        self.assertNotIn("refused_at", self.record())
+        self.assertEqual((self.lines_about(still_open.OVERDUE_LINE), self.lines_about(owner_ask.OWNER_REFUSED)), ([], []))
+
+    def runs(self, *answers, every=15 * 60):
+        """Keepawake runs `every` seconds apart, each meeting one answer of the server; (asker told, owner told) after each."""
+        told, clock = [], time.time()
+        for how in answers:
+            clock += every
+            with mock.patch("time.time", lambda now=clock: now), mock.patch.object(cli, "check_sparrow", lambda *a, **k: (cli.SPARROW_OK, "")), \
+                    (self.signed_out(how) if how else contextlib.nullcontext()):
+                owner_ask.sweep(self.cfg, self.results, self.tasks)
+            told.append((len(self.lines_about(still_open.OVERDUE_LINE)), len(self.lines_about(owner_ask.OWNER_REFUSED))))
+        return told
+
+    def test_only_a_server_that_goes_on_refusing_is_told(self):
+        no, yes = (0, 0), (1, 1)
+        for name, answers, want in (
+                ("an hour of refusals", ["401"] * 6, [no] * 4 + [yes] * 2),
+                ("one refusal, then away", ["401"] + ["503"] * 8, [no] * 9),
+                ("one refusal, away, then one more", ["401"] + ["503"] * 8 + ["401"], [no] * 10),
+                ("away in between does not feed the hour", ["401", "401", "503", "401", "401", "503", "403", "403", "401"], [no] * 8 + [yes]),
+                ("a long hour, but the last answer is no refusal", ["401"] * 4 + ["503"], [no] * 5),
+                ("it worked in between", ["401"] * 3 + [""] + ["401"] * 4, [no] * 8)):
+            with self.subTest(name):
+                self.setUp()
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                self.assertEqual(self.runs(*answers), want)
+                self.assertIsNone(self.said(), "nothing closes")
+
+    def test_a_computer_that_slept_counts_no_more_than_half_an_hour_of_it(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual(self.runs("401", "401", "401", every=9 * 3600), [(0, 0), (0, 0), (1, 1)])
+
+    def drain(self, posts):
+        """One real pass of the listener's drain; `posts` gets (room, words) of what the server receives."""
+        from ag2_sparrow import remote_gateway_bridge as gb
+
+        def req(method, path, payload=None, timeout=None, **_kw):
+            if (payload or {}).get("op") == "message":
+                posts.append((payload["room_id"], payload["body"]))
+            return {"ok": True, "event_id": "$evt", "agents": [self.ROW], "members": [{"user_id": AGENT}, {"user_id": OWNER}]}
+        with mock.patch.multiple(gb, RESULTS_DIR=self.results, ARCHIVE_RESULTS_DIR=self.results / "archive", TASKS_DIR=self.tasks,
+                                 UNDELIVERABLE_RESULTS_DIR=self.results / "undelivered", PROACTIVE_ROOM=DM, _req=req, _STATE=self.state,
+                                 URL="https://chat.s.space/relay", PROACTIVE_CLAIM_GATE=None, PROACTIVE_DISPATCH_GATE=None,
+                                 _log=lambda m: None, _reenroll_identity=lambda: AGENT), \
+                mock.patch.dict(gb._ROUTING, {"owner_dm": DM, "loaded": True, "next": time.time() + 3600}), \
+                mock.patch.dict(os.environ, {"AGENT_MXID": AGENT}), mock.patch.dict(gb._HOLD_BACKOFF, clear=True):
+            gb._post_proactive()
+
+    def told_to(self, posts):
+        """How often the asker's room and the owner's DM got their line."""
+        return (sum(room == ROOM and still_open.OVERDUE_LINE in body for room, body in posts),
+                sum(room == DM and owner_ask.OWNER_REFUSED in body for room, body in posts))
+
+    def test_a_stop_between_a_line_and_its_note_tells_nobody_twice(self):
+        """The run ends right after the owner's line, or right after the asker's; the next runs go on from the disk."""
+        publish, note = cli._publish_once, task_hold.write_ask
+        for stop in ("after the owner's line", "after the asker's line"):
+            for sent in (False, True):
+                with self.subTest(stop, sent=sent):
+                    self.setUp()
+                    self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                    self.drain([])
+                    self.runs(*["401"] * 4)
+                    posts, words = [], owner_ask.OWNER_REFUSED if "owner" in stop else still_open.OVERDUE_LINE
+
+                    def stopped(path, body, words=words):
+                        publish(path, body)
+                        if words in body:
+                            raise KeyboardInterrupt
+                    start = time.time() + 4 * 15 * 60
+                    with mock.patch("time.time", lambda now=start: now), mock.patch.object(cli, "_publish_once", stopped), \
+                            self.assertRaises(KeyboardInterrupt):
+                        self.runs("401")
+                    if sent:
+                        self.drain(posts)
+                    with mock.patch("time.time", lambda now=start + 15 * 60: now):
+                        self.runs("401", "401")
+                    self.drain(posts)
+                    self.assertEqual(self.told_to(posts), (1, 1))
+                    self.assertIs(task_hold.write_ask, note)
+
+    def test_a_new_stretch_after_a_working_answer_is_told_to_the_owner_again(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.drain([])
+        posts: list = []
+        for start, answers in ((0, ["401"] * 6), (2 * 3600, [""]), (3 * 3600, ["401"] * 6)):
+            with mock.patch("time.time", lambda now=time.time() + start: now):
+                self.runs(*answers)
+            self.drain(posts)
+        self.assertEqual(self.told_to(posts), (1, 2))
+
+    def test_one_card_that_works_while_another_is_refused_does_not_tell_the_owner_at_every_run(self):
+        second = "task-1784700000002"
+        self.task(second, ASKER, ROOM, "Something else", tier="team")
+        for tid in (TID, second):
+            self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
+        self.drain([])
+        real, posts = Space.tool, []
+        self.space.tool = lambda n, a: (False, {"code": "UNAUTHORIZED"}) if (a.get("arguments") or {}).get("question_id") == "q_2" else real(
+            self.space, n, a)
+        self.runs(*[""] * 12)
+        self.drain(posts)
+        self.assertEqual(self.told_to(posts), (1, 1))
+
+    def test_an_old_refusal_is_not_told(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        for age, told in ((owner_ask.REFUSED_FRESH_S + 60, 0), (owner_ask.REFUSED_FRESH_S - 60, 1)):
+            task_hold.write_ask(self.results, TID, {**self.record(), "refused_s": 4000.0, "refused_from": time.time() - 9000,
+                                                        "refused_at": time.time() - age, "refused_last": True})
+            with mock.patch.object(cli, "check_sparrow", lambda *a, **k: (cli.SPARROW_OK, "")):
+                owner_ask._tell_refused(self.cfg, self.results, self.tasks, "")
+            self.assertEqual(len(self.lines_about(owner_ask.OWNER_REFUSED)), told)
+
+    def test_only_these_four_words_say_that_there_is_no_card(self):
+        self.assertEqual(set(agent_actions.REFUSALS), {"INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND"})
+
+    def test_asking_keeps_the_agents_own_name_and_never_fails_over_it(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual(task_hold.agent_name(self.results), {AGENT: "Muse Agent"})
+        for n, name in enumerate((None, " ", 7)):
+            self.space.name = name
+            tid = f"task-178470000040{n}"
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
+        self.assertEqual(task_hold.agent_name(self.results), {AGENT: "Muse Agent"}, "no name says nothing")
+        self.space.name = "Muse Two"
+        self.task("task-1784700000409", ASKER, ROOM, "Do it", tier="team")
+        with mock.patch.object(task_hold, "keep_name", side_effect=OSError("full")):
+            self.assertEqual(self.hold(tid="task-1784700000409")[0], cli.REPLY_POSTED)
+
     def test_with_no_token_it_says_so(self):
         with mock.patch.object(cli, "device_env_path", lambda: self.state / "absent"), mock.patch.dict(os.environ):
             os.environ.pop("REMOTE_TASK_TOKEN", None)
             self.assertEqual(self.hold()[0], cli.REPLY_NOT_POSTED)
         self.assertIn("I'm not signed in here", self.said())
+
+    #: What an ask that posted the card may be answered with instead of the card's id.
+    @staticmethod
+    def error(code, **more):
+        return 200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"code": code, **more}, "isError": True}}
+
+    def broken_answers(self):
+        codes = ("INTERNAL", "ACTION_OUTCOME_UNKNOWN", "AGENT_API_UNAVAILABLE", "AGENT_API_ERROR", "UPSTREAM_MATRIX_ERROR",
+                 "UPSTREAM_UNAVAILABLE", "RATE_LIMITED", "CONFLICT", "SOMETHING_NEW", "", *agent_actions.REFUSALS)
+        yield from ((code or "no code", self.error(code)) for code in codes)
+        yield from ((f"http {status}", (status, {})) for status in (400, 401, 403, 404, 409, 413, 429, 500, 502, 503, 504))
+        yield "no question id", (200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"result": {}}}})
+        yield "no result", (200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"status": "completed"}}})
+        yield "a plain JSON-RPC error", (200, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "x"}})
+
+    def test_a_card_that_was_posted_is_found_by_the_same_call_whatever_its_answer_said(self):
+        for name, answer in self.broken_answers():
+            with self.subTest(name):
+                self.setUp()
+                self.space.after_post = [answer]
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                self.assertEqual((self.record()["state"], self.record()["question_id"], self.said()), ("open", "q_1", None))
+                first, again = self.space.asks()
+                self.assertEqual(first, again, "the same words under the same key")
+                self.assertEqual(self.space.posted, ["q_1"])
+
+    def test_an_error_that_stays_keeps_the_request_open_and_a_yes_given_meanwhile_counts(self):
+        # A server that only ever refuses is taken at its word; every other error leaves the card's fate open.
+        for name, answer in self.broken_answers():
+            if name in agent_actions.REFUSALS:
+                continue
+            for option, state in (("approve", "approved"), ("decline", "declined")):
+                with self.subTest(name, option=option):
+                    self.setUp()
+                    self.space.after_post = [answer] * owner_ask.TRIES
+                    self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                    self.assertIn(self.record()["state"], owner_ask.UNCONFIRMED)
+                    self.assertIsNone(self.said(), "not closed")
+                    self.assertIsNotNone(task_hold.read(self.results, TID))
+                    self.only_the_honest_line()
+                    self.space.answer(option)
+                    self.later(owner_ask.RETRY_AFTER_S + 1)
+                    self.assertEqual((self.record()["state"], self.space.posted), (state, ["q_1"]))
+                    if option == "approve":
+                        self.assertTrue(self.items()[TID]["owner_approved"]["proposal"].startswith(PROPOSAL))
+                    else:
+                        self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['declined']}\n")
+
+    def test_a_tap_between_the_lost_answer_and_the_repeat_is_read_at_once(self):
+        for option, state in (("approve", "approved"), ("decline", "declined")):
+            for unreadable in (False, True):
+                with self.subTest(option, unreadable=unreadable):
+                    self.setUp()
+                    real, asked, broken = Space.tool, [], iter([True] if unreadable else [])
+
+                    def tool(name, a, option=option):
+                        if a.get("action") == "room.question.inspect" and next(broken, False):
+                            return False, {"code": "INTERNAL"}
+                        got = real(self.space, name, a)
+                        if a.get("action") != "room.question.ask":
+                            return got
+                        asked.append(got[1]["result"]["status"])
+                        if len(asked) > 1:
+                            return got
+                        self.space.answer(option)
+                        return False, {"code": "INTERNAL"}
+                    self.space.tool = tool
+                    self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                    self.assertEqual(asked, ["pending", "pending"], "the repeat does not tell")
+                    if unreadable:
+                        self.assertEqual((self.record()["state"], self.said()), ("open", None))
+                        self.assertIsNotNone(task_hold.read(self.results, TID))
+                        owner_ask.sweep(self.cfg, self.results, self.tasks)
+                    self.assertEqual((self.record()["state"], self.space.posted), (state, ["q_1"]))
+                    if option == "approve":
+                        self.assertIn("owner_approved", self.items()[TID])
+                        self.assertIsNone(self.said())
+                    else:
+                        self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['declined']}\n")
+
+    def test_an_error_before_anything_was_sent_closes_nothing(self):
+        for name, answer in (("INTERNAL", self.error("INTERNAL")), ("AGENT_API_UNAVAILABLE", self.error("AGENT_API_UNAVAILABLE")),
+                             ("http 404", (404, {}))):
+            with self.subTest(name):
+                self.setUp()
+                real = Space.tool
+                self.space.tool = lambda n, a: (False, answer[1]["result"]["structuredContent"]) if n == "ag2.whoami" and answer[0] == 200 \
+                    else real(self.space, n, a)
+                self.space.fail = [404, 404] if answer[0] == 404 else []
+                code, said = self.hold()
+                self.assertEqual((code, self.said(), self.record(), self.space.asks()), (cli.REPLY_UNCONFIRMED, None, None, []))
+                self.assertIn("Run hold again", said)
+                self.space.tool = lambda n, a: real(self.space, n, a)
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                self.assertEqual((self.record()["state"], self.space.posted), ("open", ["q_1"]))
+
+    def test_a_send_still_under_way_is_waited_for_and_the_owner_reads_no_warning(self):
+        real, busy = Space.tool, iter([True])
+        self.space.tool = lambda n, a: (False, {"code": "CONFLICT", "message": "publication is in progress"}) \
+            if a.get("action") == "room.question.ask" and next(busy, False) else real(self.space, n, a)
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual((self.record()["state"], self.told()), ("open", []))
 
     def test_two_holds_at_once_send_one_card(self):
         fields = task_fields.task_fields(self.tasks / f"{TID}.txt", self.results)
@@ -283,7 +898,7 @@ class Asking(Base):
         self.assertEqual((self.space.asks(), self.said(), self.record()["state"]), ([], None, "sending"))
         self.held = None
         self.bound_to("Pay Dot")
-        asked = iter([None])
+        asked = iter([None] * owner_ask.TRIES)
         with mock.patch.object(owner_ask, "_dm_hold", lambda *a: next(asked, "not private")):
             self.later(owner_ask.RETRY_AFTER_S + 1)
         self.assertEqual(self.record()["state"], "unknown")
@@ -436,7 +1051,8 @@ class Asking(Base):
                 self.assertEqual(code, cli.REPLY_POSTED, said)
                 self.assertEqual(self.record()["state"], state)
                 self.assertEqual("could not be matched" in said, state == "unknown")
-                self.assertEqual((len(self.space.questions), len(self.space.asks())), (1, 1), "never a replacement")
+                self.assertEqual((len(self.space.questions), len(self.space.asks())), (1, 1 if state == "open" else owner_ask.TRIES),
+                                 "never a replacement")
                 self.assertIn(cli.HOLD_NOTICE if state == "open" else cli.HOLD_UNCONFIRMED, *self.room_lines())
 
     def test_an_unmatched_card_never_releases_the_item(self):
@@ -461,7 +1077,8 @@ class Asking(Base):
 
     def later(self, seconds):
         """The item's send is `seconds` old when the next keepawake run looks at it."""
-        task_hold.write_ask(self.results, TID, {**self.record(), "at": time.time() - seconds})
+        record, then = self.record(), time.time() - seconds
+        task_hold.write_ask(self.results, TID, {**record, **{k: then for k in ("at", "sent_at", "unclear_from", "unclear_at") if k in record}})
         return owner_ask.sweep(self.cfg, self.results, self.tasks)
 
     def lose_answers(self, times=99, wait=0.0):
@@ -563,6 +1180,496 @@ class Asking(Base):
         self.later(owner_ask.RETRY_AFTER_S + 1)
         self.assertEqual(self.record()["state"], "approved")
         self.assertIn("owner_approved", self.items()[TID])
+
+
+class NoPlace(Base):
+    """The owner has as many unanswered cards from this agent as the server allows."""
+
+    def test_the_asker_is_told_and_the_card_goes_out_once_there_is_room(self):
+        self.space.full = True
+        code, said = self.hold()
+        self.assertEqual((code, len(self.space.asks())), (cli.REPLY_POSTED, 1), said)
+        self.assertIn(cli.HOLD_LATER, next(self.results.glob("proactive-about-*")).read_text())
+        self.space.full = False
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual((self.space.posted, self.record()["state"], self.record().get("card")), (["q_1"], "open", None))
+
+    def test_with_no_room_for_seven_days_the_asker_hears_that_the_owner_was_not_asked(self):
+        self.space.full = True
+        self.hold()
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertIn(owner_ask.NEVER_ASKED, self.said())
+
+    def sweep_at(self, later):
+        """A pass `later` seconds from now."""
+        now = time.time()
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_ask.time, "time", lambda: now + later):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+
+    def test_a_passing_failure_after_the_limit_changes_the_end_only_when_a_card_may_have_gone_out(self):
+        for code, sent, said in (("sign_in", False, owner_ask.NEVER_ASKED), ("http_403", False, owner_ask.NEVER_ASKED),
+                                 ("http_403", True, owner_ask.ENDED["expired"]), ("", True, owner_ask.ENDED["expired"])):
+            with self.subTest(code=code, sent=sent):
+                self.setUp()
+                self.space.full = True
+                self.hold()
+                with mock.patch.object(owner_ask, "_to_owner", side_effect=agent_actions.ActionError(
+                        "down", code=code, transient=True, sent=sent)):
+                    self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+                self.assertEqual(self.record()["card"], owner_ask.MAY_STAND if sent else owner_ask.NO_ROOM)
+                self.sweep_at(owner_ask.EXPIRES_S + owner_ask.NO_PLACE_WAIT_S + 2)
+                self.assertEqual(self.said(), f"{ASKER} {said}\n")
+
+    def test_the_server_is_asked_again_when_it_says_a_place_opens_and_at_least_every_quarter_of_an_hour(self):
+        soon = owner_ask.datetime.fromtimestamp(time.time() + 300, owner_ask.timezone.utc)
+        for full, waits in ((soon.isoformat().replace("+00:00", "Z"), 300), ("2999-01-01T00:00:00+00:00", owner_ask.NO_PLACE_WAIT_S), ("2020-01-01T00:00:00Z", owner_ask.NO_PLACE_WAIT_S),
+                            ("?", owner_ask.NO_PLACE_WAIT_S)):
+            with self.subTest(full=full):
+                self.setUp()
+                self.space.full = full
+                self.hold()
+                self.assertAlmostEqual(self.record()["not_before"], time.time() + waits, delta=5)
+                self.sweep_at(waits - 5)
+                self.assertEqual(len(self.space.asks()), 1)
+                self.sweep_at(waits + 5)
+                self.assertEqual(len(self.space.asks()), 2)
+
+    def test_the_oldest_waiting_question_goes_first(self):
+        old, new = "task-1784700000900", "task-1784700000100"
+        self.space.full = True
+        for tid in (old, new):
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.hold(tid=tid)
+        task_hold.write_ask(self.results, old, {**task_hold.read_ask(self.results, old), "at": time.time() - 500})
+        self.space.full = False
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual((len(self.space.asks()), len(self.space.posted)), (3, 2), "the new one went behind the old one unasked")
+        self.assertEqual([a["operation_id"] for a in self.space.asks()[-2:]], [f"hold-{old}", f"hold-{new}"])
+
+    def only_the_question_is(self, answer):
+        """The server answers each question call with `answer(name, a)`, and everything else as before."""
+        def tool(name, a):
+            return answer(name, a) if a.get("action") == "room.question.ask" else Space.tool(self.space, name, a)
+        self.space.tool = tool
+
+    def test_a_flat_refusal_after_the_limit_never_tells_the_owner_of_a_card(self):
+        self.space.full = True
+        self.hold()
+        self.only_the_question_is(lambda name, a: (False, {"code": "FORBIDDEN"}))
+        for n in (1, 2):
+            self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+        self.assertEqual([a for _n, a in self.space.calls if a.get("action") == "room.message.send"], [])
+        self.assertEqual(self.said(), owner_ask.not_asked_line(ASKER, owner_ask.NotAsked("the question wasn't accepted")))
+        self.assertEqual(len(self.space.asks()), 1 + owner_ask.TRIES, "closed once, never asked again")
+
+    def test_a_lost_try_leaves_a_later_flat_refusal_open(self):
+        self.space.full = True
+        self.hold()
+        self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.only_the_question_is(lambda name, a: (False, {"code": "FORBIDDEN"}))
+        self.sweep_at(2 * owner_ask.NO_PLACE_WAIT_S)
+        self.assertEqual((self.record()["state"], self.said()), ("unknown", None), "a card may stand")
+
+    def test_a_private_chat_that_can_not_be_confirmed_later_closes_nothing(self):
+        self.space.full = True
+        self.hold()
+        self.held = "not confirmed"
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual((self.record()["card"], self.said()), (owner_ask.NO_ROOM, None))
+
+    def test_a_strange_answer_does_not_send_a_waiting_question_out_of_its_turn(self):
+        self.space.full = True
+        self.hold()
+        self.answer_task(qid="q_unknown")
+        self.items()
+        self.assertEqual(len(self.space.asks()), 1)
+
+    def test_a_try_that_gets_lost_after_the_limit_counts_its_own_seven_days(self):
+        self.space.full = True
+        with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}):
+            self.space.fail = [503]
+            self.hold()
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+        self.sweep_at(5 * 24 * 3600)
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertIsNone(self.said(), "a card sent on day five may stand until day twelve")
+        asked = len(self.space.asks())
+        self.sweep_at(5 * 24 * 3600 + owner_ask.EXPIRES_S + 1)
+        self.assertEqual((self.said(), len(self.space.asks())), (None, asked), "seven unclear days: no new try, and the last one runs out")
+        self.sweep_at(2 * owner_ask.EXPIRES_S + 2)
+        self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['expired']}\n")
+
+    def test_one_try_a_pass_while_there_is_no_room(self):
+        self.space.full = True
+        for tid in ("task-1784700000900", "task-1784700000100"):
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.hold(tid=tid)
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual(len(self.space.asks()), 2, "the first hold, and the oldest again")
+
+    def test_a_question_that_may_stand_holds_no_new_one_back(self):
+        self.space.full = True
+        self.hold()
+        self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        del self.space.tool
+        self.space.full, new = False, "task-1784700000100"
+        self.task(new, ASKER, ROOM, "Do it", tier="team")
+        self.hold(tid=new)
+        self.assertEqual(task_hold.read_ask(self.results, new)["state"], "open")
+
+    def test_a_sign_in_that_fails_for_seven_days_means_the_owner_was_never_asked(self):
+        with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}), \
+                mock.patch.object(mcp_auth, "discover", side_effect=mcp_auth.McpAuthError("down")):
+            self.hold()
+            self.assertEqual(self.record()["card"], owner_ask.NEVER_SENT)
+            self.assertIn(cli.HOLD_LATER, next(self.results.glob("proactive-about-*")).read_text())
+            self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertEqual((self.space.asks(), self.said()), ([], f"{ASKER} {owner_ask.NEVER_ASKED}\n"))
+
+    def test_a_waiting_question_that_cannot_be_tried_holds_nobody_else_back(self):
+        old, new = "task-1784700000900", "task-1784700000100"
+        self.space.full = True
+        for tid in (old, new):
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.hold(tid=tid)
+        (self.tasks / f"{old}.txt").write_text("")      # its message can't be read any more
+        self.space.full = False
+        for n in (1, 2):
+            self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+        self.assertEqual(task_hold.read_ask(self.results, new)["state"], "open")
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual(self.record()["state"], "open", "nor a new one")
+
+    def test_a_late_card_found_after_a_conflict_gets_its_own_seven_days(self):
+        self.space.full = True
+        self.hold()
+        self.space.full, self.space.lookup = False, True
+        self.space.after_post = [(409, {})]             # posted, and answered with a conflict
+        self.sweep_at(6 * 24 * 3600)
+        self.assertEqual(self.record()["state"], "open")
+        self.space.cut_questions = True
+        self.sweep_at(owner_ask.EXPIRES_S + owner_ask.EXPIRES_GRACE_S + 60)
+        self.assertEqual((self.said(), self.record()["state"]), (None, "open"))
+
+    def test_the_seven_days_count_from_the_try_that_may_have_landed(self):
+        day = 24 * 3600
+        self.space.full = True
+        self.hold()
+        self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+        self.sweep_at(day)                              # unclear, and nothing was posted
+        del self.space.tool
+        self.space.full, self.space.after_post = False, [(503, {})] * owner_ask.TRIES
+        self.sweep_at(5 * day)                          # posted, and every answer lost
+        self.assertEqual(self.space.posted, ["q_1"])
+        self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+        self.sweep_at(8 * day + 60)
+        self.assertIsNone(self.said(), "the card stands until day twelve")
+
+    def test_an_error_before_the_call_does_not_say_that_a_card_may_stand(self):
+        self.space.full = True
+        self.hold()
+        with mock.patch.object(owner_ask, "_dm_hold", side_effect=OSError("disk")):
+            self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual(self.record()["card"], owner_ask.NO_ROOM)
+
+    def test_a_repeat_sends_the_very_same_words_after_an_update_and_a_change_of_the_direct_chat(self):
+        self.space.after_post = [(503, {})] * owner_ask.TRIES
+        self.assertEqual((self.hold()[0], self.record()["card"]), (cli.REPLY_POSTED, owner_ask.MAY_STAND))
+        self.dm = "!newdm:example.org"
+        with mock.patch.object(owner_ask, "EXPIRES_S", 3 * 24 * 3600), mock.patch.object(
+                owner_ask, "OPTIONS", [{"id": "approve", "label": "Yes"}, {"id": "decline", "label": "No"}]), mock.patch.dict(
+                owner_ask.ANSWERED_BY, {"allow_free_text": True}):
+            self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+            self.assertEqual((self.record()["state"], self.space.posted), ("open", ["q_1"]))
+            self.space.answer("approve")
+            self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1, "read back as the card that was sent")
+        self.assertEqual(self.space.asks()[0], self.space.asks()[-1])
+
+    def test_a_process_that_stops_in_the_middle_of_a_send_leaves_a_card_that_may_stand(self):
+        with mock.patch.object(agent_actions.Client, "execute", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.hold()
+        self.assertEqual(self.record()["card"], owner_ask.MAY_STAND)
+
+    def test_a_card_sent_on_the_sixth_day_gets_its_own_seven_days(self):
+        self.space.full = True
+        self.hold()
+        self.space.full = False
+        self.sweep_at(6 * 24 * 3600)
+        self.assertEqual(self.record()["state"], "open")
+        self.space.cut_questions = True             # one read fails, a day after the card went out
+        self.sweep_at(owner_ask.EXPIRES_S + owner_ask.EXPIRES_GRACE_S + 60)
+        self.assertEqual((self.said(), self.record()["state"]), (None, "open"))
+
+    def test_a_lost_answer_before_the_limit_does_not_hide_that_the_owner_was_never_asked(self):
+        self.space.full = True
+        with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}):
+            self.space.fail = [503]
+            self.hold()
+        for n in range(1, 5):
+            self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+        self.assertEqual(self.space.posted, [])
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertEqual(self.said(), f"{ASKER} {owner_ask.NEVER_ASKED}\n")
+
+    def test_one_place_goes_to_the_oldest_question_whoever_is_due_first(self):
+        old, new = "task-1784700000900", "task-1784700000100"
+        self.space.full = True
+        for tid in (old, new):
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.hold(tid=tid)
+        first = task_hold.read_ask(self.results, old)  # as if asked ten minutes before the new one
+        task_hold.write_ask(self.results, old, {**first, "at": first["at"] - 600, "not_before": first["not_before"] - 600})
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S - 599)   # still no place: the old one waits another quarter of an hour
+        self.space.full = False
+
+        def one_place(name, a):
+            got = Space.tool(self.space, name, a)
+            self.space.full = bool(self.space.posted)
+            return got
+        self.only_the_question_is(one_place)
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 2)   # the new one is due, the old one not yet
+        self.sweep_at(2 * owner_ask.NO_PLACE_WAIT_S - 590)
+        self.assertEqual(list(self.space.operations), [f"hold-{old}"])
+
+    def test_the_line_in_the_room_follows_the_last_try(self):
+        self.space.full = True
+        fields = task_fields.task_fields(self.tasks / f"{TID}.txt", self.results, "")
+        with self.assertRaises(agent_actions.ActionError):    # stopped before the room heard anything
+            owner_ask.ensure(self.cfg, self.results, TID, fields, DM, PROPOSAL, sleep=lambda _s: None)
+        self.space.full, self.space.fail = False, [503] * owner_ask.TRIES
+        with mock.patch.object(owner_ask, "NO_PLACE_WAIT_S", 0.0):      # its turn has come
+            self.hold()
+        self.assertIn(cli.HOLD_UNCONFIRMED, next(self.results.glob("proactive-about-*")).read_text())
+
+
+class EveryState(Base):
+    """The cells of the table in the PR text that no other test holds."""
+    sweep_at, only_the_question_is, answer_task = NoPlace.sweep_at, NoPlace.only_the_question_is, Base.answer_task
+
+    def wait_for_room(self, *tids):
+        self.space.full = True
+        for tid in tids:
+            self.task(tid, ASKER, ROOM, "Do it", tier="team") if tid != TID else None
+            self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
+
+    def test_no_room_and_the_clock_set_back(self):
+        self.wait_for_room(TID)
+        task_hold.write_ask(self.results, TID, {**self.record(), "not_before": time.time() + 30 * 24 * 3600})
+        self.space.full = False
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual(self.record()["state"], "open", "a wait is never longer than a quarter of an hour")
+
+    def test_any_state_and_the_clock_set_back_by_an_hour(self):
+        for name in ("no room", "may stand", "open"):
+            with self.subTest(name):
+                self.setUp()
+                if name == "no room":
+                    self.wait_for_room(TID)
+                    self.space.full = False
+                elif name == "may stand":
+                    self.space.after_post = [(503, {})] * owner_ask.TRIES
+                    self.hold()
+                else:
+                    self.hold()
+                asked = len(self.space.asks())
+                self.space.answer("approve") if name == "open" else None
+                self.sweep_at(-3600)
+                self.assertEqual((len(self.space.asks()), self.said()), (asked, None))
+                self.assertIsNotNone(self.record(), "still ours")
+                self.sweep_at(-3600 + owner_ask.NO_PLACE_WAIT_S + 61)
+                self.assertEqual((self.record()["state"], self.space.posted), ("approved" if name == "open" else "open", ["q_1"]))
+
+    def test_no_room_and_another_owner(self):
+        self.wait_for_room(TID)
+        self.space.full, self.held = False, "the owner is another"
+        for day in range(1, 7):
+            self.sweep_at(day * 24 * 3600)
+        self.assertEqual((self.space.posted, self.said()), ([], None))
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertEqual(self.said(), f"{ASKER} {owner_ask.NEVER_ASKED}\n")
+
+    def test_may_stand_and_a_card_that_ended_meanwhile(self):
+        for status in ("expired", "cancelled"):
+            with self.subTest(status):
+                self.setUp()
+                self.space.after_post = [(503, {})] * owner_ask.TRIES
+                self.hold()
+                self.space.questions["q_1"]["status"] = status
+                self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+                self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED[status]}\n")
+
+    def test_may_stand_after_the_last_try_and_the_owners_late_yes(self):
+        self.only_the_question_is(lambda name, a: (Space.tool(self.space, name, a), (False, {"code": "UPSTREAM_UNAVAILABLE"}))[1])
+        self.hold()
+        self.sweep_at(3 * 24 * 3600)
+        asked = len(self.space.asks())
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertEqual((len(self.space.asks()), self.said()), (asked, None))
+        del self.space.tool
+        self.space.answer("approve")
+        self.answer_task()
+        now = time.time()
+        with mock.patch("time.time", lambda: now + owner_ask.EXPIRES_S + 60):
+            self.assertIn("owner_approved", self.items()[TID])
+
+    def test_a_record_of_the_release_before(self):
+        old = {"state": "sending", "operation_id": f"hold-{TID}", "room": DM, "agent": AGENT, "owner": OWNER, "at": time.time() - 100, "tried": True,
+               "prompt": owner_ask.prompt_for(task_fields.task_fields(self.tasks / f"{TID}.txt", self.results), PROPOSAL)}
+        for name, record, answer, state in (("sending", old, None, "open"), ("sending, refused", old, "FORBIDDEN", "unknown")):
+            with self.subTest(name):
+                self.setUp()
+                task_hold.write_ask(self.results, TID, record)
+                task_hold.place(self.results, TID)
+                if answer:
+                    self.only_the_question_is(lambda name, a: (False, {"code": answer}))
+                self.sweep_at(1)
+                self.assertEqual(self.record()["state"], state)
+
+    def test_no_room_and_a_worker_that_stopped_before_the_room_heard_anything(self):
+        old, new = "task-1784700000900", TID
+        self.wait_for_room(old)
+        fields = task_fields.task_fields(self.tasks / f"{new}.txt", self.results, "")
+        with self.assertRaises(agent_actions.ActionError):
+            owner_ask.ensure(self.cfg, self.results, new, fields, DM, PROPOSAL, sleep=lambda _s: None)
+        before = {p.name for p in self.results.glob("proactive-about-*")}
+        task_hold.write_ask(self.results, new, {**self.record(), "not_before": 1.0})
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        lines = [p.read_text() for p in self.results.glob("proactive-about-*") if p.name not in before]
+        self.assertEqual(len(lines), 1, "the room hears it although it is not this question's turn")
+        self.assertIn(cli.HOLD_LATER, lines[0])
+        self.assertEqual(len(self.space.asks()), 1, "and nobody is asked out of turn")
+
+    def test_an_item_that_got_its_answer_sends_no_card_any_more(self):
+        for name in ("no room", "may stand"):
+            with self.subTest(name):
+                self.setUp()
+                if name == "no room":
+                    self.wait_for_room(TID)
+                    self.space.full = False
+                else:
+                    self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+                    self.hold()
+                    del self.space.tool
+                (self.results / f"{TID}.txt").write_text("Done already.\n")
+                asked = len(self.space.asks())
+                self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+                self.answer_task(qid="q_unknown")
+                self.items()
+                self.assertEqual((len(self.space.asks()), self.space.posted, self.said()), (asked, [], "Done already.\n"))
+
+    def test_an_answered_item_holds_no_younger_question_back(self):
+        old = "task-1784700000900"
+        for name in ("answered", "answered and archived", "gone"):
+            with self.subTest(name):
+                self.setUp()
+                self.wait_for_room(old, TID)
+                (self.results / f"{old}.txt").write_text("Done already.\n")
+                if name != "answered":
+                    (self.tasks / f"{old}.txt").unlink()
+                if name == "gone":
+                    (self.results / f"{old}.txt").unlink()
+                self.space.full = False
+                for n in (1, 2, 3):
+                    self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+                self.assertEqual(self.record()["state"], "open")
+
+    def test_a_question_asked_under_a_clock_that_was_a_month_ahead(self):
+        self.wait_for_room(TID)
+        month = 30 * 24 * 3600
+        record = self.record()
+        task_hold.write_ask(self.results, TID, {**record, "at": record["at"] + month, "not_before": record["not_before"] + month})
+        self.space.full = False
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.sweep_at(2 * (owner_ask.NO_PLACE_WAIT_S + 1))
+        self.assertEqual(self.record()["state"], "open", "a quarter of an hour at most, as the table says")
+
+    def test_a_yes_for_an_item_that_got_its_answer_gives_no_go(self):
+        self.hold()
+        self.space.answer("approve")
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        self.assertEqual(self.record()["state"], "approved")
+        (self.results / f"{TID}.txt").write_text("Done already.\n")
+        self.assertFalse(owner_ask.use(self.cfg, self.results, self.tasks, TID).get("spent"))
+        self.assertEqual((self.record()["state"], self.items()), ("approved", {}), "nor is it listed")
+
+    def test_open_then_answered_elsewhere_then_the_owners_yes(self):
+        self.hold()
+        (self.results / f"{TID}.txt").write_text("Done already.\n")
+        for option in ("approve", "decline"):
+            with self.subTest(option):
+                self.space.answer(option)
+                self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+                self.answer_task()
+                self.assertEqual((self.items(), self.said()), ({}, "Done already.\n"))
+                self.assertFalse(owner_ask.use(self.cfg, self.results, self.tasks, TID).get("spent"))
+
+    def test_an_approval_nobody_uses_runs_out_after_seven_days(self):
+        self.hold()
+        self.space.answer("approve")
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        now = time.time()
+        with mock.patch("time.time", lambda: now + owner_ask.EXPIRES_S - 60):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+            self.assertIn("owner_approved", self.items()[TID])
+        with mock.patch("time.time", lambda: now + owner_ask.EXPIRES_S + 120):
+            self.assertNotIn(TID, self.items(), "not offered any more, before anything closed it")
+            self.assertFalse(owner_ask.use(self.cfg, self.results, self.tasks, TID).get("spent"))
+            self.assertIsNone(self.said())
+            self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
+            self.assertEqual((self.said(), self.record()["state"]), (f"{ASKER} {owner_ask.ENDED['unused']}\n", "unused"))
+            self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 0, "told once")
+
+    def test_an_approval_that_ran_out_adds_nothing_to_an_answer_given_elsewhere(self):
+        self.hold()
+        self.space.answer("approve")
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        (self.results / f"{TID}.txt").write_text("Done already.\n")
+        self.sweep_at(owner_ask.EXPIRES_S + 120)
+        self.assertEqual(self.said(), "Done already.\n")
+
+    def test_a_hold_made_under_a_clock_that_was_ahead_still_holds(self):
+        self.hold()
+        path = self.results / task_hold.HOLD_DIR / f"{TID}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "since": time.time() + 30 * 24 * 3600}))
+        self.assertIn("already held", self.hold()[1])
+        path.write_text(json.dumps({**json.loads(path.read_text()), "since": time.time() + 30 * 24 * 3600}))
+        self.assertTrue(self.items()[TID]["held"], "the worker is not told to do it again")
+
+    def test_two_waiting_questions_keep_their_order_when_the_clock_is_put_right(self):
+        month = 30 * 24 * 3600
+        for older, younger in (("task-1784700000900", TID), (TID, "task-1784700000900")):
+            with self.subTest(older=older):
+                self.setUp()
+                self.wait_for_room(older, younger)
+                for n, tid in enumerate((older, younger)):
+                    record = task_hold.read_ask(self.results, tid)
+                    task_hold.write_ask(self.results, tid, {**record, "at": time.time() + month + 600 * n,
+                                                            "not_before": record["not_before"] + month})
+                self.space.full = False
+                for n in (1, 2, 3):
+                    self.sweep_at(n * (owner_ask.NO_PLACE_WAIT_S + 1))
+                self.assertEqual([task_hold.read_ask(self.results, t).get("question_id") for t in (older, younger)], ["q_1", "q_2"])
+
+    def test_a_yes_that_ran_out_is_not_called_approved(self):
+        self.hold()
+        self.space.answer("approve")
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        now = time.time()
+        err = io.StringIO()
+        with mock.patch("time.time", lambda: now + owner_ask.EXPIRES_S + 120), contextlib.redirect_stderr(err):
+            code = cli.main(["approved", str(self.results / f"{TID}.txt")])
+        self.assertEqual(code, cli.REPLY_NOT_POSTED)
+        self.assertNotIn("is approved", err.getvalue())
+
+    def test_the_line_of_a_hold_from_a_clock_that_was_ahead_is_kept_for_later(self):
+        self.hold()
+        path = self.results / task_hold.HOLD_DIR / f"{TID}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "since": time.time() + 30 * 24 * 3600}))
+        veto = task_hold.line_veto(self.results, TID, 0)
+        self.assertTrue(veto is None or isinstance(veto, task_hold.Defer), veto)
 
 
 class Answers(Base):
@@ -697,7 +1804,7 @@ class Answers(Base):
         self.assertIsNone(self.said())
         self.assertEqual(self.said(second), f"{ASKER} {owner_ask.ENDED['expired']}\n")
         late = time.time() - owner_ask.EXPIRES_S - owner_ask.EXPIRES_GRACE_S - 1
-        task_hold.write_ask(self.results, TID, {**self.record(), "at": late})
+        task_hold.write_ask(self.results, TID, {**self.record(), "at": late, "sent_at": late})
         self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
         self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['expired']}\n")
 
@@ -737,6 +1844,78 @@ class Answers(Base):
         self.space.answer("approve")
         self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
         self.assertIn("owner_approved", self.items()[TID])
+
+    def test_an_answer_that_cannot_be_read_leaves_the_card_open_and_is_read_again(self):
+        self.hold()
+        self.space.answer("approve")
+        self.space.cut_questions = True
+        with self.assertRaises(agent_actions.ActionError):
+            owner_ask.check({"AGENT_MXID": AGENT}, self.results, self.tasks, TID)
+        self.assertEqual(task_hold.read_ask(self.results, TID)["state"], "open")
+        self.space.cut_questions = False
+        self.assertEqual(owner_ask.sweep({"AGENT_MXID": AGENT}, self.results, self.tasks), 1)
+        self.assertEqual(task_hold.read_ask(self.results, TID)["state"], "approved")
+
+    def test_the_listing_stays_json_whatever_prints_on_its_way(self):
+        from ag2_sparrow import remote_gateway_bridge as bridge
+        self.hold()
+        real = owner_ask.apply
+
+        def noisy(*a, **k):
+            bridge._log("a line of the bridge")
+            print("a stray print")
+            return real(*a, **k)
+        with mock.patch.object(owner_ask, "apply", noisy), mock.patch.object(bridge, "_append_log_file"):
+            self.assertEqual(list(self.items()), [TID])
+
+    def test_an_answer_cut_on_its_way_is_an_error_with_its_size_in_the_log(self):
+        from ag2_sparrow import remote_gateway_bridge as bridge
+        whole = json.dumps({"agents": [{"id": AGENT, "owner": OWNER, "owner_dm_room": DM}]}).encode()
+        case = {}
+
+        class Cut(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body, length = case["is"]
+                self.send_response(200)
+                if length == "chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    body = b"%x\r\n%s\r\n%x\r\n%s" % (15, body[:15], 100, body[15:])
+                elif length is not None:
+                    self.send_header("Content-Length", str(length))
+                self.end_headers()
+                self.wfile.write(body)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Cut)
+        threading.Thread(target=server.serve_forever, args=(STOP_S,), daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        n = len(whole)
+        lines = []
+        with mock.patch.object(bridge, "URL", f"http://127.0.0.1:{server.server_port}"), \
+                mock.patch.object(bridge, "_append_log_file", lines.append), contextlib.redirect_stdout(io.StringIO()) as printed:
+            case["is"] = (whole, n)
+            self.assertEqual(bridge._registry_row(AGENT)["owner_dm_room"], DM)
+            self.assertEqual(lines, [])
+            for body, length, size in ((whole[:20], n, f"20 bytes arrived, {n} announced"), (b"", n, f"0 bytes arrived, {n} announced"),
+                                       (whole[:20], 20, "20 bytes arrived, 20 announced"), (whole[:20], None, "20 bytes arrived, no length announced"),
+                                       (whole[:20], "chunked", "20 bytes arrived, no length announced"), (b"", 0, None), (b"", None, None)):
+                for within in (None, 5):
+                    with self.subTest(body=body, length=length, within=within):
+                        case["is"] = (body, length)
+                        lines.clear()
+                        with self.assertRaises(Exception):
+                            if within:
+                                bridge._req("GET", "/v1/agents?x=1", deadline=time.monotonic() + within)["agents"]
+                            else:
+                                bridge._registry_row(AGENT)
+                        self.assertEqual(lines, [f"[remote-gateway-bridge] broken answer to /v1/agents: {size}"] if size else [])
+            self.assertEqual(printed.getvalue(), "", "some callers' stdout is their answer")
+            with mock.patch.object(bridge, "_LAUNCHED_VIA", "supervised"), self.assertRaises(Exception):
+                case["is"] = (whole[:20], n)
+                bridge._registry_row(AGENT)
+            self.assertIn("20 bytes arrived", printed.getvalue(), "under a supervisor stdout is the log")
 
     def test_an_answer_that_cannot_be_checked_waits_then_is_listed_without_a_grant(self):
         self.space.answer("approve")
@@ -796,13 +1975,17 @@ class Calls(Base):
 
     def test_each_failure_says_whether_asking_again_may_help(self):
         who = ("ag2.whoami", {})
-        for status, transient in ((503, True), (429, True), (403, False)):
+        for status in (503, 429, 403, 404):
             self.space.fail = [status]
-            self.refused(lambda: self.client().tool(*who), f"http_{status}", transient)
+            self.refused(lambda: self.client().tool(*who), f"http_{status}", True)
+        for code in agent_actions.REFUSALS:
+            for env in ({"code": code, "details": {"error_code": "target_cannot_answer"}}, {"error": {"code": code}}):
+                self.space.tool = lambda name, a, env=env: (False, env)
+                self.refused(lambda env=env: self.client().tool(*who), agent_actions._code(env), False)
         self.space.tool = lambda name, a: (False, {"code": "RATE_LIMITED"})
         self.refused(lambda: self.client().tool(*who), "RATE_LIMITED", True)
         self.space.tool = lambda name, a: (True, {"status": "approval_required"})
-        self.refused(lambda: self.client().read("room.question.inspect", {}, DM), "", False)
+        self.refused(lambda: self.client().read("room.question.inspect", {}, DM), "", True)
         dead = agent_actions.Client("http://127.0.0.1:9", "relay-secret", 0.5)
         self.refused(lambda: dead.tool(*who), "sign_in", True)
         client = self.client()
@@ -815,7 +1998,8 @@ class Calls(Base):
     def test_a_card_answered_without_its_id_is_not_taken_as_sent(self):
         real = Space.tool
         self.space.tool = lambda name, a: (True, {"result": {}}) if "execute" in name else real(self.space, name, a)
-        self.assertEqual(self.hold()[0], cli.REPLY_NOT_POSTED)
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual((self.record()["state"], self.record().get("question_id", ""), self.said()), ("sending", "", None))
 
 
 class Words(unittest.TestCase):
@@ -824,6 +2008,14 @@ class Words(unittest.TestCase):
         self.assertGreater(text.index("`/bin/x hold --ask <its result_file>` sends it itself"),
                            text.index(runtime_text.PRECEDENCE))
         self.assertTrue(runtime_text._commands_ok(runtime_text.OWNER_CARD_RULE))
+
+    def test_the_owners_question_is_never_handed_over_and_that_rule_comes_after_every_handoff_text(self):
+        served = {"revision": "r", "text_schema_version": 1, "runtime_text": {
+            "prompt": "p", "worker_note": "Put it in a HANDOFF block.", "restart_hint": "h", "tier_addenda": {"team": "HANDOFF first"}}}
+        rule = "never hand the question over to the main session."
+        for cache in (None, served):
+            text, _source = runtime_text.wake_context(cache, {})
+            self.assertGreater(text.index(rule), text.rindex("HANDOFF"))
 
 
 if __name__ == "__main__":

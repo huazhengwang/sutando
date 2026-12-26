@@ -5,6 +5,7 @@ relay's own origin only), then each call is one `tools/call` on the endpoint the
 kept on disk and no value of either token reaches an error text."""
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -17,14 +18,23 @@ REPLY_MAX = 1024 * 1024
 TIMEOUT_S = 3.0
 # The Action needs the tool the host confirms, not the safe one.
 REQUIRES_EXECUTE = "ACTION_REQUIRES_EXECUTE"
+# The server does not take this agent's sign-in; only a new one changes that.
+NO_SIGN_IN = "no_sign_in"
+SIGN_IN_REFUSED = ("http_401", "http_403", "UNAUTHORIZED", NO_SIGN_IN)
+# The only answers that say the server looked at the call and turned it down. Any other error, a status with no
+# answer included, may follow a call that was carried out.
+REFUSALS = ("INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND")
 
 
 class ActionError(Exception):
-    """A call that gave no result. `transient`: the same call may work later. `code`: the server's word."""
+    """A call that gave no result. `transient`: unless the server refused it, it may have been carried out, or work
+    later. `code`: the server's word; `details`: what it gave with it.
+    `sent`: False when the sign-in failed, so the call itself was never made."""
 
-    def __init__(self, message: str, *, code: str = "", transient: bool = False):
+    def __init__(self, message: str, *, code: str = "", transient: bool = False, details: "Optional[dict]" = None,
+                 sent: bool = True):
         super().__init__(message)
-        self.code, self.transient = code, transient
+        self.code, self.transient, self.details, self.sent = code, transient, details or {}, sent
 
 
 def _answer(result: dict) -> dict:
@@ -51,6 +61,18 @@ def _code(env: dict) -> str:
     return ""
 
 
+def _details(env: dict) -> dict:
+    """What an error answer says beside its code, wherever that server puts it."""
+    for source in (env, env.get("error")):
+        if isinstance(source, dict) and isinstance(source.get("details"), dict):
+            return source["details"]
+    return {}
+
+
+def _refused(env: dict) -> bool:
+    return any(isinstance(source, dict) and source.get("code") in REFUSALS for source in (env, env.get("error")))
+
+
 class Client:
     def __init__(self, relay_url: str, secret: str, timeout: float = TIMEOUT_S):
         self._relay, self._secret, self._timeout = relay_url, secret, timeout
@@ -61,7 +83,8 @@ class Client:
             mint_url, self._url = mcp_auth.discover(self._relay, self._secret, self._timeout)
             self._access = mcp_auth.mint(mint_url, self._secret, self._timeout)
         except mcp_auth.McpAuthError as e:
-            raise ActionError(str(e), code="sign_in", transient=True) from None
+            raise ActionError(str(e), code=f"http_{e.status}" if e.status in (401, 403) else "sign_in",
+                              transient=True, sent=False) from None
 
     def _post(self, name: str, arguments: dict) -> dict:
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -79,19 +102,18 @@ class Client:
                 except urllib.error.HTTPError as e:
                     e.close()
                     status, reply = e.code, None
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
             raise ActionError(f"{name} got no answer ({type(e).__name__})", transient=True) from None
         if reply is None:
-            raise ActionError(f"{name} answered http {status}", code=f"http_{status}",
-                              transient=status in (408, 425, 429) or status >= 500)
+            raise ActionError(f"{name} answered http {status}", code=f"http_{status}", transient=True)
         result = reply.get("result") if isinstance(reply, dict) else None
         if not isinstance(result, dict):
-            raise ActionError(f"{name} answered without a result")
+            raise ActionError(f"{name} answered without a result", transient=True)
         env = _answer(result)
         if result.get("isError"):
             code = _code(env)
             raise ActionError(f"{name} was refused ({code or 'no reason given'})", code=code,
-                              transient=code in ("RATE_LIMITED", "UPSTREAM_UNAVAILABLE"))
+                              transient=not _refused(env), details=_details(env))
         return env
 
     def tool(self, name: str, arguments: dict) -> dict:
@@ -118,7 +140,7 @@ class Client:
     @staticmethod
     def _result(action: str, env: dict) -> dict:
         if not isinstance(env.get("result"), dict):
-            raise ActionError(f"{action} gave no result", code=_code(env))
+            raise ActionError(f"{action} gave no result", code=_code(env), transient=True)
         return env["result"]
 
 

@@ -19,6 +19,7 @@ unbound room: the place a destination inferred from activity would be.
   g) receipts: an unknown outcome and a lost receipt are held on every pass and never queued
      again; a run that died before its file was written resumes the same name; only a
      receipt that says nothing was delivered lets the next run queue anew
+  o) a note from a watched room (skills/room-observe) goes this way, and is over only on the receipt
 
 Loads src/remote-gateway-bridge.py in-process with an isolated workspace and a fake `_req`.
 Run: python3 tests/owner-notice-dm-only.test.py
@@ -200,6 +201,27 @@ def main() -> int:
     check(gw.rooms() == [DM_A], f"a) the notice is posted to the owner DM and not the shared room: {gw.rooms()}")
     check(state == "pending" and notify(ws, "a1") == "sent", "a) queued is pending; sent only after the receipt")
 
+    print("o) a note from a watched room (skills/room-observe) is over only when the DM has its event id")
+    spec = importlib.util.spec_from_file_location("observe_state", REPO / "skills" / "room-observe" / "scripts" / "observe_state.py")
+    observe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(observe)
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    batch, _ = observe.report(ws, SHARED, {"event": "$m1", "summary": "asks for you", "sender": "Sam", "owner": OWNER_A}, 600, 1000.0)
+    first = observe.deliver(ws, batch["claim"], "One waits", 1000.0)
+    gw.registry_down = True
+    mod._post_proactive()
+    down = observe.deliver(ws, batch["claim"], "One waits", 5000.0)
+    check(first.startswith("queued") and down.startswith("queued") and gw.posts == [],
+          f"o) queued, and still open while the send cannot be made ({first} / {down})")
+    gw.registry_down = False
+    reread(mod)
+    mod._post_proactive(); mod._post_proactive()
+    done = observe.deliver(ws, batch["claim"], "One waits", 5001.0)
+    after = observe.deliver(ws, batch["claim"], "One waits", 5002.0)
+    mod._post_proactive()
+    check((done, after) == ("delivered 1", "unknown") and gw.rooms() == [DM_A] and "asks for you" in gw.posts[0]["body"],
+          f"o) posted once, to the owner DM, and only then reported: {gw.rooms()} ({done} / {after})")
+
     print("b) no owner DM")
     gw = Gateway(); gw.rows[AGENT_A]["owner_dm_room"] = ""
     ws, mod = connection(gw, AGENT_A)
@@ -211,7 +233,7 @@ def main() -> int:
           f"b) nothing is queued and the key is not surfaced: {first}, {again}, {queued(ws)}")
     if owner_notice is not None:
         rc, out = run(owner_notice.main, ["--key", "b1", "--message", FYI])
-        check(rc == 3 and out.startswith("held b1"), f"b) the CLI exits non-zero, so nothing chained on it commits ({out})")
+        check(rc == 3 and out.startswith("held: ") and "b1" not in out, f"b) the CLI exits non-zero, so nothing chained on it commits ({out})")
         gw.rows[AGENT_A]["owner_dm_room"] = DM_A
         reread(mod)
         run(owner_notice.main, ["--key", "b1", "--message", FYI])
@@ -636,6 +658,9 @@ def main() -> int:
     check(len(gw2.posts) == n and sum(e["state"] == "acked" for e in kept.values()) == owner_notice.ACKED_KEPT
           and owner_notice.entry_id("still-open", "") in kept,
           f"g) only acknowledged entries age out, the newest {owner_notice.ACKED_KEPT} kept: {len(kept)}")
+    acked = {k for k, e in kept.items() if e["state"] == "acked"}
+    check(acked == {owner_notice.entry_id(f"q{i}", "") for i in range(8, n)},
+          "g) and those are the last acknowledged, not the last by name")
 
     print("g) a ledger that cannot be read, and two runs at once")
     for label, text in (("corrupt", "{not json"), ("of the wrong shape", '["a"]'),
@@ -644,7 +669,7 @@ def main() -> int:
         (ws / "state" / "owner-notices.json").write_text(text)
         rc, out = run(owner_notice.main, ["--key", "c1", "--message", FYI, "--workspace", str(ws)])
         ack = owner_notice.acknowledge(ws, "c1")
-        check(rc == 3 and out.startswith("held c1") and queued(ws) == [] and not ack[0]
+        check(rc == 3 and out.startswith("held: ") and "c1" not in out and queued(ws) == [] and not ack[0]
               and (ws / "state" / "owner-notices.json").read_text() == text,
               f"g) a ledger {label} queues nothing, says so and is left as found")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)

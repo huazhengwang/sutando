@@ -54,7 +54,7 @@ presses Continue for the monitor and for the owner's tap alike and closes the se
 way it went (an unknown outcome closes it too, and the owner is asked). Only a seat parked on a second screen with
 nothing pressed on it keeps it, within 15 minutes and the same pane process. Any first screen drawn that the switch does
 not cover closes the flow before any "already tried" check. The drawn screen is kept once per distinct drawing in `<workspace>/state/account-screens/` (at most six), local only: addresses and
-organisation names are replaced by letters of the same width so the wrapping is kept, with the pane width, the Claude Code
+organisation names (and every other word that is not fixed screen text) are replaced by letters of the same width so the wrapping is kept, accents and vowel signs are dropped, and the row marker is ignored when deciding whether a drawing is new, with the pane width (of the pane the screen is read from), the Claude Code
 version and what was decided; it never goes into a card, a room, the relay or a PR. A try
 that could not confirm its selection is read again every 8 seconds, up to six times; its one card follows a
 minute after the screen was first seen. Each answer's line in `logs/account-move.log` carries the seat, the
@@ -326,7 +326,9 @@ Claude core's switch is made, the card also starts the worker pool's pass
 (`skills/worker-pool/scripts/pool_account_move.py follow`, detached; only when that skill is installed)
 and its outcome adds one sentence saying so. The pool keeps one card, "Moving sessions to the new
 account". With no stored sign-in file nothing restarts: each session "will use the new account from its
-next request", and a worker stopped at its usage limit is sent "continue" once. With one, the card says
+next request", and a worker stopped at its usage limit is sent "continue" once (once more if
+nobody saw it taken and the worker still stands there); the card closes when each was seen going on,
+or after a day, saying that it stopped tracking them. With one, the card says
 why and the pool falls back to restarting each worker that shares the core's folder into its own
 conversation once its turn and background work have ended ("Move now" for background work). Nothing
 claims a session is on the new account before a launch record shows it. Codex workers and workers with

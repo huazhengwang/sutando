@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,9 @@ _REASON_RE = re.compile(r"[a-z0-9-]{1,40}")
 _MAX_BYTES = 4096
 # A hold line about a task is named with its notice generation, far below any message timestamp.
 NOTICE_GEN_LIMIT = 10**6
+# The one name of each of an item's still-open lines, so whoever says it finds what became of an earlier try:
+# work goes on elsewhere, nobody did anything, and not finished long after the first.
+WAIT_TS, OVERDUE_TS, LATE_TS = STILL_OPEN = tuple(range(NOTICE_GEN_LIMIT, NOTICE_GEN_LIMIT + 3))
 # Epoch seconds before year 5138: bounds `since` to a sane, finite range.
 _MAX_EPOCH = 1e11
 SINCE_SKEW_S = 5.0
@@ -151,6 +155,77 @@ def _create_at(result_dir: Path, name: str, body: bytes) -> bool:
         _quietly(os.close, dfd)
 
 
+def first_for(result_dir: Path, key: str, tid: str) -> bool:
+    """Whether `tid` is the first task to claim `key` in this results dir, for good. The same task may ask again, so
+    one that stopped between its claim and its line is not refused."""
+    name = f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.line"
+    if _create_at(result_dir, name, json.dumps({"task": tid}).encode("utf-8")):
+        return True
+    dfd = _held_dir(result_dir, create=False)
+    try:
+        return (_json_at(dfd, name)[0] or {}).get("task") == tid
+    finally:
+        os.close(dfd)
+
+
+_STRETCH_FILE = "sign-in-refused.stretch"
+
+
+def refused_stretch(result_dir: Path) -> float:
+    """When the stretch of refused sign-ins this install is in was first seen: kept before it is told, so a
+    restart tells it under the same name."""
+    now = time.time()
+    if _create_at(result_dir, _STRETCH_FILE, json.dumps({"from": now}).encode("utf-8")):
+        return now
+    dfd = _held_dir(result_dir, create=False)
+    try:
+        return bounded_number((_json_at(dfd, _STRETCH_FILE)[0] or {}).get("from"), 0, _MAX_EPOCH) or 0.0
+    finally:
+        os.close(dfd)
+
+
+def end_refused_stretch(result_dir: Path) -> None:
+    """The server took the sign-in: the next refusal starts a stretch of its own."""
+    dfd = _open_dir(result_dir, create=False)
+    if dfd is None:
+        return
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(_STRETCH_FILE, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
+_NAME_FILE = "agent-name.json"
+
+
+def keep_name(result_dir: Path, agent: str, name) -> None:
+    """Remember the display name the server gave for this install's agent, for a reader that may not ask it."""
+    if isinstance(name, str) and name.strip() and (agent_name(result_dir) != {agent: name.strip()}):
+        dfd = _held_dir(result_dir, create=True)
+        try:
+            with _locked(dfd):
+                _replace_at(dfd, _NAME_FILE, {"agent": agent, "name": name.strip()[:200]})
+        finally:
+            os.close(dfd)
+
+
+def agent_name(result_dir: Path) -> dict:
+    """{agent id: its display name} as last kept; {} when none was, or it cannot be read."""
+    try:
+        dfd = _open_dir(result_dir, create=False)
+        if dfd is None:
+            return {}
+        try:
+            record = _json_at(dfd, _NAME_FILE)[0] or {}
+        finally:
+            os.close(dfd)
+    except (OSError, ValueError):
+        return {}
+    agent, name = record.get("agent"), record.get("name")
+    return {agent: name} if isinstance(agent, str) and isinstance(name, str) else {}
+
+
 def _quietly(op, *args, **kwargs) -> None:
     try:
         op(*args, **kwargs)
@@ -175,7 +250,7 @@ def read(result_dir: Path, tid: str) -> "dict | None":
 
 def read_checked(result_dir: Path, tid: str) -> "dict | None":
     """`read`, but an unreadable hold dir or marker raises OSError instead of reading as None:
-    one that cannot be read now is not one that is absent."""
+    one that cannot be read now is not one that is absent. Nor is one from ahead of the clock, until settle_clock ran."""
     name = _name(tid)
     dfd = _open_dir(result_dir, create=False)
     if dfd is None:
@@ -184,6 +259,8 @@ def read_checked(result_dir: Path, tid: str) -> "dict | None":
         record, why = _json_at(dfd, name)
         if record is None and bounded_file_read.unreadable(why):
             raise OSError(f"the hold marker of {tid} is {why}")
+        if _ahead((record or {}).get("since")):
+            raise OSError(f"the hold marker of {tid} is from a clock that was ahead")
         return _marker(record)
     finally:
         os.close(dfd)
@@ -322,12 +399,15 @@ def disarm_notice(result_dir: Path, tid: str, token: str) -> None:
 def line_veto(result_dir: Path, tid: str, ts: "int | None") -> "str | None":
     """Asked at a drain's send of a message about `tid` named with `ts`: why a hold line (ts below
     NOTICE_GEN_LIMIT) must not be sent, or None. Only the record's own generation, once armed,
-    with its hold standing, is sent; a record from before generations needs its hold standing."""
-    if ts is None or not 0 <= ts < NOTICE_GEN_LIMIT:
+    with its hold standing, is sent; a record from before generations needs its hold standing.
+    A still-open line is sent only while no hold stands: the hold said its own line."""
+    if ts is None or not 0 <= ts <= STILL_OPEN[-1]:
         return None
     try:
-        fields = notice_record(result_dir, tid)
         held = read_checked(result_dir, tid)
+        if ts in STILL_OPEN:
+            return "the item waits for the owner" if held is not None else None
+        fields = notice_record(result_dir, tid)
     except (OSError, ValueError) as e:
         # Unreadable is not absent: the drain keeps the line for a later pass.
         return Defer(f"its hold could not be checked ({e})")
@@ -369,6 +449,35 @@ def notice_marked(result_dir: Path, tid: str) -> bool:
         os.close(dfd)
 
 
+# The moments a hold or a card record keeps, all of them past when they were written.
+_MOMENTS = ("since", "at", "sent_at", "unclear_from", "unclear_at", "read_at", "replayed_at", "answered_at", "used_at",
+            "refused_from", "refused_at")
+
+
+def _ahead(value) -> bool:
+    return (bounded_number(value, 0, _MAX_EPOCH) or 0) > time.time() + SINCE_SKEW_S
+
+
+def settle_clock(result_dir: Path) -> None:
+    """Bring each moment that lies ahead of the clock back to now, in the order they had: the clock was set back since
+    they were written, and an item would else be left alone until the clock has caught up."""
+    dfd = _open_dir(result_dir, create=False)
+    if dfd is None:
+        return
+    try:
+        with _locked(dfd):
+            records = {n: _json_at(dfd, n, _ASK_MAX_BYTES)[0] or {} for n in os.listdir(dfd)
+                       if n.endswith((".json", ".ask")) and valid_tid(n.rpartition(".")[0])}
+            ahead = {n: [k for k in _MOMENTS if _ahead(r.get(k))] for n, r in records.items()}
+            times, now = sorted({records[n][k] for n, keys in ahead.items() for k in keys}), time.time()
+            settled = {t: now - (len(times) - i) / 1000 for i, t in enumerate(times)}      # a millisecond apart
+            for name, keys in ahead.items():
+                if keys:
+                    _replace_at(dfd, name, {**records[name], **{k: settled[records[name][k]] for k in keys}})
+    finally:
+        os.close(dfd)
+
+
 def prune(result_dir: Path, task_dir: Path) -> None:
     """Drop the holds of tasks no longer in `task_dir` (answered and archived)."""
     dfd = _open_dir(result_dir, create=False)
@@ -383,7 +492,7 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         os.close(dfd)
 
 
-ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed")
+ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed", "unused")
 ASK_LOCK_WAIT_S = 30.0
 _ASK_MAX_BYTES = 32 * 1024
 
@@ -396,7 +505,7 @@ def _ask_fields(record) -> "dict | None":
     texts = ("operation_id", "room", "agent", "owner", "prompt")
     if not (isinstance(record, dict) and record.get("state") in ASK_STATES
             and all(isinstance(record.get(k), str) and record[k] for k in texts)
-            and isinstance(record.get("question_id", ""), str) and _valid_since(record.get("at"))
+            and isinstance(record.get("question_id", ""), str) and bounded_number(record.get("at"), 0, _MAX_EPOCH) is not None
             and (record["state"] in ("sending", "unknown", "expired") or record.get("question_id"))):
         return None
     return record

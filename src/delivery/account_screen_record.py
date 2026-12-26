@@ -5,8 +5,8 @@ refused, one copy of the drawn block (title down to the key hint) is kept under
 the workspace's `account-screens` state folder, with the pane width, the Claude Code version and what the parser
 decided. Addresses and organisation names become letters of the same width (one letter per distinct name, so
 two accounts stay two), spaces and punctuation stay, so the wrapping is kept. A line that is not a known line
-of the screen keeps only its shape. One file per distinct drawing, at most KEEP of them, the oldest dropped.
-It is never put in a card, a room, the relay or a PR. Never raises.
+of the screen keeps only its shape. One file per distinct drawing (the row marker is ignored when deciding that), at
+most KEEP of them, the oldest dropped. Accents and vowel signs are dropped, their base letters masked. It is never put in a card, a room, the relay or a PR. Never raises.
 """
 import hashlib
 import json
@@ -36,11 +36,27 @@ KNOWN_PHRASES = (
 _PHRASES = re.compile(r"(?<![^\W_])(?:" + "|".join(re.escape(p) for p in sorted(KNOWN_PHRASES, key=len, reverse=True)) + r")(?![^\W_])")
 
 
+_ENCLOSING = ("CIRCLED", "SQUARED", "SQUARE ", "PARENTHESIZED", "REGIONAL INDICATOR")
+
+
+def _spells(ch: str) -> bool:
+    """Whether `ch` is a letter or digit, or an enclosed, squared or parenthesised form of one (circled kana and
+    hangul, squared words, flag letters): by its Unicode name, then whether it normalises to a letter or is named one."""
+    if ch.isalnum():
+        return True
+    name = unicodedata.name(ch, "")
+    if not any(word in name for word in _ENCLOSING):
+        return False
+    return any(c.isalnum() for c in unicodedata.normalize("NFKC", ch)) or "LETTER" in name
+
+
 def _letters(text: str, letter: str) -> str:
     """`text` with each letter or digit replaced by `letter` (two for a wide character), everything else kept."""
     out = []
     for ch in text:
-        if ch.isalnum():
+        if unicodedata.category(ch)[0] == "M":
+            continue  # an accent or a vowel sign has no width of its own: dropped, the base letter is masked
+        if _spells(ch):
             out.append(letter * (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1))
         else:
             out.append(ch)
@@ -86,7 +102,10 @@ def mask_line(line: str, names: _Names) -> str:
     """One line with every address and organisation masked by name and everything else masked unless it is
     an exact known phrase of the screen, so a line nobody foresaw keeps only its shape."""
     out, pos = [], 0
-    for m in _ADDRESS.finditer(line):
+    while True:
+        m = _ADDRESS.search(line, pos)  # from where the last name ended: an address inside an organisation is not asked twice
+        if m is None:
+            break
         out += [_readable(line[pos:m.start()]), names.address(m.group(0))]
         pos = m.end()
         if line.startswith(" (", pos):
@@ -121,7 +140,7 @@ def record(workspace, text: str, *, width, version, decided: str, now: Optional[
         lines = mask(text)
         if not lines:
             return None
-        key = hashlib.sha256(json.dumps(lines).encode()).hexdigest()[:16]
+        key = hashlib.sha256(json.dumps([re.sub(r"[❯›]", " ", ln) for ln in lines]).encode()).hexdigest()[:16]  # the selection marker is not a new drawing
         from workspace_default import status_path, write_status
         folder = status_path(FOLDER, Path(workspace))
         path = folder / f"{key}.json"

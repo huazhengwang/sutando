@@ -56,7 +56,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
 import pending_questions_room_question as room_q
-from pending_questions_outbox import RoomAnswers, RoomAsks
+from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
 from pending_questions_store import (DB_SCHEMA, INCOMPLETE, OPEN_RAW, TERMINAL, GuardFailed, Outbox, Question,
@@ -399,16 +399,84 @@ def _redeliver_now(ws: Path, store, out: dict) -> None:
         out["db_error"] = f"row delivery record not rewritten yet ({type(e).__name__}: {e}); held for reconcile"
 
 
-def _close_for_click(ws: Path, ask_id: str, token: str, answered=None) -> tuple:
+class _PassCloser:
+    """The store side of one clicks pass: one connection and one read of the rows for all its clicks.
+    `settled` gives the verdict of every click whose question is closed already; a call closes one row.
+    The reconcile (outbox replay, stale marks) runs at most once, and only for a click whose row needs
+    it: a backlog held in the outbox does not stand between a tap and its close."""
+
+    def __init__(self, ws: Path):
+        self.ws, self.store, self.where, self.rows = ws, None, "", {}
+        self.down, self.reconciled, self._op = None, False, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        op, self._op = self._op, None
+        shut = getattr(getattr(self.store, "client", None), "shut", None)
+        if shut is not None:
+            shut()  # first: a call the pass gave up on must not start another request
+        if op is not None:
+            op.__exit__(None, None, None)
+        cards.wait_for_left_behind(5)
+
+    def settled(self, claims: dict) -> dict:
+        """{hitl_id: (stale | closed, message)} for {hitl_id: (ask_id, claim token)}, from local close
+        records and one read of the rows; a click whose question is open or unknown is left out."""
+        closed = HeldRecords(self.ws).closes()
+        out = {h: (cards.STALE, f"{REFUSED_PREFIX} — recorded here as {closed[a]['status']} already")
+               for h, (a, _) in claims.items() if a in closed}
+        # Under the pass's own limit, so the store gives up by itself before the pass gives up on it.
+        self.store, self.where = room_store(self.ws, timeout=cards.PASS_DEADLINE_SEC * 0.8)
+        if self.store is None:
+            self.down = f"room database not used ({self.where}); the owner's Status cannot be checked"
+            return out
+        try:
+            op = getattr(self.store, "operation", nullcontext)()
+            op.__enter__()
+            self._op = op
+            self.rows = {e["ask_id"]: e for e in self.store.entries()}
+        except Exception as e:  # noqa: BLE001
+            self.down = f"room database unreachable ({type(e).__name__}: {e})"
+            return out
+        for hitl_id, (ask_id, token) in claims.items():
+            row = self.rows.get(ask_id)
+            if hitl_id not in out and row and row["status"] in TERMINAL:
+                current = {"status": row["owner_status"] or "Open", "closed": row["status"]}
+                out[hitl_id] = refused_click(ask_id, current, lambda row=row: row["click_token"], token,
+                                            f"its row is closed ({row['status']})")
+        return out
+
+    def _reconcile(self) -> None:
+        from util_paths import host_label
+        self.reconciled = True
+        try:
+            reconcile_pending(self.store, self.ws, host_label())
+        except Exception as e:  # noqa: BLE001 — the close below says what the store answers
+            print(f"pending-questions clicks: reconcile failed ({type(e).__name__}: {e})", file=sys.stderr)
+
+    def __call__(self, ws: Path, ask_id: str, token: str, answered=None) -> tuple:
+        if self.down:
+            return cards.DEFERRED, f"deferred: {self.down}"
+        row = self.rows.get(ask_id)
+        if not self.reconciled and (row is None or row["stale"] or row["incomplete"]):
+            self._reconcile()
+        return _close_for_click(ws, ask_id, token, answered, (self.store, self.where))
+
+
+def _close_for_click(ws: Path, ask_id: str, token: str, answered=None, opened=None) -> tuple:
     """(closed | stale | deferred, message) for a click claim. Only the room itself can say the
-    owner's Status is open, so there is no local fallback: anything it cannot verify defers."""
+    owner's Status is open, so there is no local fallback: anything it cannot verify defers.
+    `opened`: the pass's own (store, where), already read; without it one is opened and reconciled."""
     from util_paths import host_label
-    store, where = room_store(ws)
+    store, where = opened or room_store(ws)
     if store is None:
         return cards.DEFERRED, f"deferred: room database not used ({where}); the owner's Status cannot be checked"
     try:
         with getattr(store, "operation", nullcontext)():
-            reconcile_pending(store, ws, host_label())
+            if opened is None:
+                reconcile_pending(store, ws, host_label())
             if not store_history(ws) and store.status_of(ask_id) is not None:
                 Outbox(ws).commit_history(ask_id)
             store.close(ask_id, "Answered", require_open=True, token=token,
@@ -440,7 +508,8 @@ def refused_click(ask_id: str, current: dict, row_token, token: Optional[str], w
 def clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     """The owner's clicks on the calling session's own decision cards, each handed over as an actionable
     choice once, and again only after an unacked lease (pending_questions_clicks); the row closes through this adapter."""
-    return cards.clicks(Path(workspace), _close_for_click, manager, now, caller)
+    with _PassCloser(Path(workspace)) as closer:
+        return cards.clicks(Path(workspace), closer, manager, now, caller)
 
 
 def due_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
@@ -451,8 +520,27 @@ def held_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     return cards.held_clicks(Path(workspace), manager, now, caller)
 
 
+def unhanded_clicks(workspace: Path, manager=None, caller=None) -> list:
+    return cards.unhanded_clicks(Path(workspace), manager, caller)
+
+
+def stuck_clicks(workspace: Path, manager=None) -> Optional[str]:
+    return cards.stuck_holder(manager or cards.manager_for(Path(workspace)))
+
+
 def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
     return cards.ack_click(Path(workspace), ask_id, token, manager)
+
+
+def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:
+    """(done, message): this session acted on the tap from its message. The card is settled and the row's
+    close is recorded here, with no store call; the next reconcile writes it to the row."""
+    ws = Path(workspace)
+
+    def record(c: dict) -> tuple:
+        text = answer_text({"label": c["label"], "at": c["tapped_at"], "words": c["words"], "room": c["room"]})
+        return _close_locally(ws, ask_id, "Answered", "acted on as a message", answer=text)
+    return cards.settle_acted(ws, ask_id, record, manager, caller)
 
 
 # ---- the ask ----------------------------------------------------------------------
@@ -534,6 +622,69 @@ def _reconcile_now(ws: Path, out: dict) -> None:
         out["db_error"] = f"room database unreachable ({type(e).__name__}: {e}); held for the next reconcile"
 
 
+def _operation_unknown_to_server(ws: Path, rec: dict) -> bool:
+    """The server holds no record of the ask's operation (NOT_FOUND), which is all it says of a
+    question card's. Any record there, or one that cannot be read, is not this case: the operation
+    then has to prove the question, as before."""
+    state, _, why = room_q.lookup_operation(ws, rec["room"], rec["operation_id"])
+    return state == room_q.ABSENT and why != "the operation was never dispatched"
+
+
+def _asker(ws: Path, rec: dict) -> str:
+    """The agent the ask was made as: the one it names, else (it names none for the core's own agent)
+    the core's agent on the connection that serves the ask's room. '' when neither can be told."""
+    named = (rec.get("question") or {}).get("asked_by")
+    if named:
+        return str(named)
+    try:
+        import connections  # noqa: PLC0415
+        from agent_display_name import agent_mxid  # noqa: PLC0415
+        env = {k: v for k, v in os.environ.items() if k != connections.SESSION_WORKER_ENV}
+        own = connections.room_agent_mxid(rec["room"], workspace=ws, environ=env)
+        if own is None:                         # one connection: this workspace's record, else the channel's file
+            own = str((connections.primary_row(ws) or {}).get("agent_mxid") or "").strip() or agent_mxid(env)
+        return own or ""
+    except Exception:  # noqa: BLE001 — an identity that cannot be read proves nothing
+        return ""
+
+
+def _whole(rec: dict) -> bool:
+    """Whether the ask's own record carries every fact that binds a question to it."""
+    return all(isinstance(rec.get(k), str) and rec[k] for k in ASK_FACTS) and isinstance(rec.get("options"), list)
+
+
+def _marked(rec: dict) -> bool:
+    """Whether the ask's choices carry its own mark (`core_ask.marked_ids`), as its record kept them before
+    the call was handed out. An ask recorded without one never is."""
+    mark, choices = rec.get("mark"), rec.get("choices")
+    return bool(isinstance(mark, str) and core_ask.MARK_RE.fullmatch(mark) and isinstance(choices, dict)
+                and {i for i, _ in room_q.choices(rec.get("options"))} == set(choices)
+                and any(i == f"{plain}.{mark}" for i, plain in choices.items()))
+
+
+def _plain_choice(rec: dict, rcpt: dict) -> dict:
+    """The receipt with the choice as the asker knows it, by this ask's own stored ids and nothing else."""
+    choices = rec.get("choices")
+    if not isinstance(choices, dict) or rcpt.get("option_id") not in choices:
+        return rcpt
+    return {**rcpt, "option_id": choices[rcpt["option_id"]]}
+
+
+def _inspected_question(ws: Path, rec: dict, only: str) -> Optional[dict]:
+    """The question `only` as this ask's own, by the server's record of that question alone: its choices
+    carry this ask's mark, and all of their ids and labels, the room, the prompt, the person asked and the
+    creator are the ask's. The server answers NOT_FOUND to `operation.inspect` for a question card, so its
+    operation cannot always be read. None for an ask without a mark: its words prove nothing."""
+    if not _marked(rec):
+        return None
+    state, rcpt, _ = room_q.inspect_question(ws, rec["room"], only)
+    asker = _asker(ws, rec)
+    if state != room_q.FOUND or not asker or room_q.mismatches(
+            rcpt, owner=rec["owner"], room=rec["room"], prompt=rec["prompt"], options=rec["options"], creator=asker):
+        return None
+    return {"question_id": only, "operation": rec["operation_id"], "created_by": rcpt.get("created_by")}
+
+
 def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
     """The question this ask's own operation posted, by the platform's records: (FOUND, {question_id,
     operation, created_by}), (ABSENT, None) when the platform holds no such operation and this
@@ -542,8 +693,11 @@ def _posted_question(ws: Path, rec: dict, only: Optional[str] = None) -> tuple:
     only when its room, target, prompt and choices are the ask's and its creator is the agent the
     operation is bound to. `only` narrows it to one question id."""
     room, tid = rec.get("room"), str(rec.get("task_id") or "")
-    if not all(isinstance(rec.get(k), str) and rec[k] for k in ASK_FACTS) or not isinstance(rec.get("options"), list):
+    if not _whole(rec):
         return room_q.UNKNOWN, None             # an ask record that cannot bind a question binds none
+    if only is not None and _operation_unknown_to_server(ws, rec):
+        if (found := _inspected_question(ws, rec, only)) is not None:
+            return room_q.FOUND, found
     journal = room_q.asks_in_journal(ws, tid) if tid else {}
     absent = journal is not None
     for op in dict.fromkeys([rec["operation_id"], *(journal or {})]):
@@ -572,6 +726,20 @@ def _link(ws: Path, ask_id: str, found: dict) -> dict:
                                         created_by=found["created_by"])
     _reconcile_now(ws, out)
     return out
+
+
+def _closed_already(ws: Path, ask_id: str) -> str:
+    """How the question was closed meanwhile, in chat for example: by a close recorded here or by its row.
+    '' for an open one, and for one whose row cannot be read now: asked twice is better than never."""
+    held = HeldRecords(ws).closes().get(ask_id)
+    if held:
+        return str(held["status"])
+    try:
+        store, _ = room_store(ws)
+        status = store.status_of(ask_id) if store is not None else None
+    except Exception:  # noqa: BLE001 — a row that cannot be read closes nothing
+        return ""
+    return status if status in TERMINAL else ""
 
 
 def _ask_as_text(ws: Path, ask_id: str, why: str) -> dict:
@@ -603,8 +771,9 @@ def room_question_linked(workspace: Path, ask_id: str, question_id: str) -> dict
 
 
 def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
-    """The asker says it could not post it. Text goes out only once the platform holds no such
-    question; a posted one is linked, and an outcome that cannot be told is left held. The result
+    """The asker says it could not post it. A question found posted is linked, and an outcome the
+    records leave open is held. Else text goes out, once, though a card may be on screen all the same:
+    asked twice is better than never, and either answer closes the row. The result
     carries `verdict` (text | linked | waiting) and `message`."""
     ws = Path(workspace)
     rec = core_ask.held_room_ask(ws, ask_id)
@@ -623,16 +792,20 @@ def _epoch(stamp) -> float:
 
 def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str = "") -> tuple:
     """(linked | text | waiting, message, the link's or the text's own result) for one requested
-    question never linked. Text only when the platform holds no such question (`_posted_question`),
+    question never linked. Text only when no such question is found (`_posted_question`) or the ask has no mark,
     and never with `text` off (a task just woken by an answer may be this very question's)."""
     state, found = _posted_question(ws, rec)
     if state == room_q.FOUND:
         out = _link(ws, ask_id, found)
         return "linked", f"it was posted as room question {found['question_id']}; its row names it now", out
+    if text and state != room_q.ABSENT and _whole(rec) and not _marked(rec) and _operation_unknown_to_server(ws, rec):
+        state = room_q.ABSENT                   # without a mark nothing will ever link it
     if state != room_q.ABSENT or not text:
         return "waiting", WAITING, None
-    reason = "the platform holds no such question" + (f"; {why}" if why else "")
-    return "text", "the platform holds no such question; asked as text in the same DM instead", \
+    if closed := _closed_already(ws, ask_id):
+        return "waiting", f"it is closed already ({closed}), so it is not asked again", None
+    reason = "no question was found for it" + (f"; {why}" if why else "")
+    return "text", f"no question was found for it; asked as text in the same DM instead. {core_ask.MAYBE_A_CARD}", \
         _ask_as_text(ws, ask_id, reason)
 
 
@@ -644,12 +817,16 @@ def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: O
     ws = Path(workspace)
     now = time.time() if now is None else now
     asks, out = RoomAsks(ws), []
+    for ask_id, rec in RoomChoices(ws).entries():
+        if now - _epoch(rec.get("saved_at")) > ROOM_ASK_KEEP_SEC:
+            RoomChoices(ws).delete(ask_id)
     for ask_id, rec in asks.entries():
         saved = _epoch(rec.get("saved_at"))
         if now - saved > ROOM_ASK_KEEP_SEC:
             asks.delete(ask_id)
             continue
-        if rec.get("question_id") or (task_id is not None and rec.get("task_id") != task_id):
+        if rec.get("question_id") or rec.get("texted_at") or (
+                task_id is not None and rec.get("task_id") != task_id):
             continue
         if now - max(saved, _epoch(rec.get("checked_at") or "")) < min_age:
             continue
@@ -680,6 +857,9 @@ def _apply_answer(ws: Path, ask_id: str, rcpt: dict) -> dict:
     except Exception as e:  # noqa: BLE001 — the answer stays held for the next pass
         ok, msg = False, f"not closed ({type(e).__name__}: {e})"
     if ok or msg.startswith(REFUSED_PREFIX):
+        asked = RoomAsks(ws).get(ask_id) or {}
+        if asked.get("question_id") and isinstance(asked.get("choices"), dict):
+            RoomChoices(ws).save(ask_id, asked["question_id"], asked["choices"])     # before the ask's own record goes
         RoomAnswers(ws).delete(ask_id)
         RoomAsks(ws).delete(ask_id)
     else:
@@ -693,6 +873,16 @@ def apply_room_answers(workspace: Path) -> list:
     return [_apply_answer(ws, ask_id, rec.get("receipt") or {}) for ask_id, rec in RoomAnswers(ws).entries()]
 
 
+def _tapped_in_vain(ws: Path, rec: dict, question_id: str) -> bool:
+    """Whether the owner answered a card that reads as this ask's and yet is not linked to it, by the
+    server's record: he may believe that it counted, so the text must not wait."""
+    if not _whole(rec) or not _operation_unknown_to_server(ws, rec):
+        return False
+    state, rcpt, _ = room_q.inspect_question(ws, rec["room"], question_id)
+    return state == room_q.FOUND and rcpt["status"] == "answered" and not room_q.mismatches(
+        rcpt, owner=rec["owner"], room=rec["room"], prompt=rec["prompt"], options=rec["options"])
+
+
 def room_question_answered(workspace: Path, task: dict) -> list:
     """Close the row of each room question this task asked that the platform's own record shows
     answered by the person it was asked of: [{ask_id, question_id, receipt, closed, message}].
@@ -704,6 +894,20 @@ def room_question_answered(workspace: Path, task: dict) -> list:
     if not tid:
         return out
     reconcile_room_asks(ws, task_id=tid, min_age=0, text=False)
+    # The wake line's question id is room text: only a candidate, linked on `--asked`'s own proof.
+    for ask_id, rec in RoomAsks(ws).entries():
+        if rec.get("task_id") != tid or rec.get("question_id") or not isinstance(rec.get("options"), list):
+            continue
+        for qid in (task or {}).get("wake_questions") or ():
+            if not isinstance(qid, str) or not core_ask.QUESTION_ID_RE.match(qid):
+                continue
+            state, found = _posted_question(ws, rec, only=qid)
+            if state == room_q.FOUND:
+                _link(ws, ask_id, found)
+                break
+            if not rec.get("texted_at") and _tapped_in_vain(ws, rec, qid) and not _closed_already(ws, ask_id):
+                _ask_as_text(ws, ask_id, "the owner answered a card that cannot be tied to it")
+                break
     for ask_id, rec in RoomAsks(ws).entries():
         if rec.get("task_id") != tid:
             continue
@@ -713,7 +917,8 @@ def room_question_answered(workspace: Path, task: dict) -> list:
             out.append({**base, "message": "left open: this task is not from the room and person it was asked of"})
             continue
         if not qid:
-            out.append({**base, "message": "left open: whether it was posted cannot be told yet"})
+            out.append({**base, "message": "left open: whether it was posted cannot be told yet" if not rec.get("texted_at") else
+                        "left open: no answer on a card can be tied to it; it was asked as text, and the answer to that counts"})
             continue
         state, rcpt, why = room_q.inspect_question(ws, rec["room"], qid)
         if state != room_q.FOUND:
@@ -732,9 +937,12 @@ def room_question_answered(workspace: Path, task: dict) -> list:
             continue
         bad = room_q.refusals(rcpt, owner=rec["owner"], room=rec["room"], prompt=rec["prompt"],
                               options=rec["options"], creator=rec["created_by"])
+        if _marked(rec) and rcpt.get("answer_kind") == "choice" and rcpt.get("option_id") not in rec["choices"]:
+            bad.append("the selected option is none of the choices this ask offered")
         if bad:
             out.append({**base, "receipt": rcpt, "message": "left open: " + "; ".join(bad)})
             continue
+        rcpt = _plain_choice(rec, rcpt)
         RoomAnswers(ws).save(ask_id, rcpt)
         out.append(_apply_answer(ws, ask_id, rcpt))
     return out
@@ -750,7 +958,7 @@ def room_question_receipt(workspace: Path, question_id: str, room: Optional[str]
         return {"ok": False, "room": room, "receipt": None, "refusals": [NOT_A_QUESTION_ID]}
     if not core_ask.QUESTION_ID_RE.match(question_id or ""):
         return {"ok": False, "room": room, "receipt": None, "refusals": ["that is not a question id"]}
-    held = next((r for _, r in RoomAsks(ws).entries() if r.get("question_id") == question_id), None)
+    held = next((r for _, r in RoomAsks(ws).entries() + RoomChoices(ws).entries() if r.get("question_id") == question_id), None)
     room = room or (held or {}).get("room") or owner_dm(owner_routing(ws))
     if not room:
         return {"ok": False, "room": None, "receipt": None, "refusals": ["no room given and no owner DM is known"]}
@@ -758,6 +966,8 @@ def room_question_receipt(workspace: Path, question_id: str, room: Optional[str]
     if state != room_q.FOUND:
         return {"ok": False, "room": room, "receipt": None,
                 "refusals": [f"the platform's record could not be read ({why})"]}
+    rcpt = _plain_choice(held or {}, rcpt)
+    expect_option = _plain_choice(held or {}, {"option_id": expect_option})["option_id"]     # its full id will do too
     bad = room_q.refusals(rcpt, room=room, option=expect_option)
     return {"ok": not bad, "room": room, "receipt": rcpt, "refusals": bad}
 

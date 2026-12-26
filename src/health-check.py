@@ -86,6 +86,7 @@ from cron_loop_policy import (  # noqa: E402
 )
 from sutando_config import resolve_core_runtime, resolve_down_bridge_action  # noqa: E402
 import process_pins  # noqa: E402
+import private_file  # noqa: E402
 import pool_suspension  # noqa: E402
 import tmux_pane_keys  # noqa: E402
 import watcher_identity  # noqa: E402
@@ -1677,23 +1678,47 @@ def check_workspace_wiring() -> "dict | None":
     }
 
 
+PRIVATE_FILE_PROBLEM_WINDOW_S = 24 * 3600
+
+
+def check_private_file_access(record: Optional[Path] = None, now: Optional[float] = None) -> "dict | None":
+    """A credential file not written, or left without its private access list, in the last day: which
+    files and why, never what they hold. None when there is nothing to say."""
+    record = record or WORKSPACE_DIR / "state" / private_file.PROBLEMS_NAME
+    since = (time.time() if now is None else now) - PRIVATE_FILE_PROBLEM_WINDOW_S
+    rows = private_file.recent_problems(record, since=since)
+    if not rows:
+        return None
+    latest = {str(r.get("path")): str(r.get("problem")) for r in rows}
+    shown = "; ".join(f"{path}: {why}" for path, why in list(latest.items())[:5])
+    more = f" (+{len(latest) - 5} more)" if len(latest) > 5 else ""
+    return {
+        "name": "private-file-access",
+        "status": "warn",
+        "detail": f"{len(latest)} file(s) could not be made private to this user: {shown}{more}",
+    }
+
+
 def check_decision_card_clicks(workspace_dir: Optional[Path] = None) -> "dict | None":
     """The periodic wakeup for decision-card clicks: a deferred click, or a handoff whose lease ran
     out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs. A click
-    another session has left waiting too long is named with that session, since only it can take it."""
+    another session has left waiting too long is named with that session, since only it can take it.
+    A pass that runs on past its limit is named with its pid: nothing else would say so."""
     import pending_questions_reader as pq_reader  # noqa: PLC0415 — the core contract, adapter injected
     ws = Path(workspace_dir) if workspace_dir else WORKSPACE_DIR
     try:
         store = skill_roots.declared(pq_reader.DECLARATION, ws)
         due, _ = pq_reader.due_clicks(ws, store)
         held, _ = pq_reader.held_clicks(ws, store)
+        stuck = pq_reader.stuck_clicks(ws, store)
     except Exception:  # noqa: BLE001 — an unreadable store is not a click owed
         return None
-    parts = []
+    parts = [stuck] if stuck else []
     if due:
         parts.append(f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
                      "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
-                     "`hitl_click: true` task (CLAUDE.md, Pending decisions)")
+                     "`hitl_click: true` task (CLAUDE.md, Pending decisions); for one already acted on from the "
+                     "tap's message, `ack <ask-id> --acted` instead")
     late = [f"{h['ask_id']} for {h['asker']}" for h in held or [] if h["overdue"]]
     if late:
         parts.append(f"{len(late)} answered card(s) wait for the session that sent them ({', '.join(late)}) — have "
@@ -4703,6 +4728,30 @@ def _evict_own_stale_bridge(name: str) -> "tuple[bool, str]":
     return (True, "evicted + confirmed exited")
 
 
+def _sparrowd_core_opted_in() -> "bool | None":
+    """Whether this workspace opts its core gateway bridge in to sparrowd: False only when the gate's
+    marker is proven absent, None when that cannot be told."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_gate_answer(WORKSPACE_DIR)
+    except Exception:  # noqa: BLE001 - an unreadable gate is unknown, never unset
+        return None
+
+
+def _sparrowd_core_refusal(name: str) -> str:
+    """Why health-check may not restart, evict or spawn the bridge `name` right now, through launchd or
+    directly; empty when it may. Only a proven "not opted in" lets the gateway bridge through."""
+    if name != "gateway-bridge":
+        return ""
+    opted = _sparrowd_core_opted_in()
+    if opted is False:
+        return ""
+    return (("this workspace opts its core gateway bridge in to sparrowd" if opted else
+             "whether this workspace opts its core gateway bridge in to sparrowd could not be read")
+            + " — not restarting its launchd job, evicting or spawning a bridge beside it; sparrowd starts "
+            "and restarts its own core (docs/connections.md, \"The core bridge under sparrowd\")")
+
+
 def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
     """Single supervision-aware owner of every bridge restart (down and stale).
 
@@ -4728,6 +4777,11 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
         return False, (f"BOTH this checkout's and another install's supervision are present "
                        f"for {name} (job/wrapper mix) — refusing to kickstart, kill, or spawn "
                        f"into a contested singleton; reconcile the installs manually")
+    # Read now, not from the row, and again before each act: the opt-in can be set while this runs.
+    # The gateway job's wrapper takes an opt-in it cannot read for unset and starts a bare bridge.
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     if verdict == "supervised":
         if kick_label is not None:
             try:
@@ -4738,6 +4792,9 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
                     return True, f"restarted through launchd supervisor ({kick_label}, kickstart -k)"
             except (subprocess.TimeoutExpired, OSError):
                 pass
+        refused = _sparrowd_core_refusal(name)
+        if refused:
+            return False, refused
         if _kill_supervised_child(name):
             return True, ("killed this checkout's supervised child (confirmed exited); "
                           "the wrapper's keepalive respawns it on current code")
@@ -4751,10 +4808,16 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
     if plan is None:
         return False, "no capable interpreter/env — restart skipped (see startup.sh launch requirements)"
     if stale:
+        refused = _sparrowd_core_refusal(name)
+        if refused:
+            return False, refused
         evicted, why = _evict_own_stale_bridge(name)
         if not evicted:
             return False, (f"stale pre-eviction not verified ({why}) — refusing to spawn a "
                            f"duplicate next to a possibly-live stale process")
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     # _launch_bridge does real I/O (mkdir/open/Popen); a raising spawn must
     # degrade to a reported failure, never abort the whole health-check pass.
     try:
@@ -7158,6 +7221,22 @@ GATEWAY_CORE_HELD_DETAIL = (
     '"The core bridge under sparrowd")')
 
 
+GATEWAY_CORE_NOT_STARTED_DETAIL = (
+    "sparrowd could not start its core gateway bridge and is retrying: its launcher ended before any "
+    "bridge ran, so this install's own bridge is not serving. The launcher refuses a start for several "
+    "reasons; which one is in its latest \"[sparrow-core-bridge]\" line in the log sparrowd writes to "
+    '(docs/connections.md, "The core bridge under sparrowd")')
+
+
+def _sparrowd_core_not_started() -> bool:
+    """Whether a running sparrowd reports its core's launcher refused the start; False when none answers."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_start_refused(WORKSPACE_DIR)
+    except Exception:  # noqa: BLE001 - a probe that cannot run reports nothing
+        return False
+
+
 def _sparrowd_core_held() -> bool:
     """Whether a running sparrowd reports its core gateway bridge held; False when none answers."""
     try:
@@ -7187,6 +7266,8 @@ def check_gateway_bridge() -> "dict | None":
         return None
     if _sparrowd_core_held():
         return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_HELD_DETAIL}
+    if _sparrowd_core_not_started():
+        return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_NOT_STARTED_DETAIL}
     try:
         # pgrep exits 1 for no-match but 2/3 when broken; probe_pids keeps those
         # apart. The relay name is a compat stub, so it is a real duplicate.
@@ -8437,6 +8518,16 @@ def _is_skill_link(path: Path) -> bool:
         return False
 
 
+def _is_retired_skill_link(entry: Path, skills_src: Path) -> bool:
+    """A dangling symlink straight into this checkout's skills/: the skill was removed here."""
+    if not entry.is_symlink() or entry.exists():
+        return False
+    target = Path(os.path.join(entry.parent, os.readlink(entry)))
+    if os.path.lexists(target):  # the entry is still here: a link to an unmounted place
+        return False
+    return target.name == entry.name and target.parent.resolve() == skills_src.resolve()
+
+
 def check_skill_symlinks() -> dict:
     """Detect skills in the OSS repo checkout that are not symlinked into
     the Claude home's skills/ dir. A missing symlink means Claude Code never
@@ -8516,24 +8607,21 @@ def check_skill_symlinks() -> dict:
             # is self-consistent, and another DURABLE clone is a supported layout.
             misdirected.append((skill_name, os.path.realpath(dst)))
 
-    # Dangling links whose skill is NOT in this repo are missed by the loop
-    # above, which only walks repo skills. They are still dead entries that make
-    # a skill silently unloadable, so sweep the destination too. Reported, never
-    # auto-removed: the target may belong to another checkout that is simply
-    # not mounted right now, and deleting someone else's link is not this
-    # check's call.
+    # Dead links the repo walk above cannot see. Only one into this checkout is ours to
+    # remove: another target may be a checkout that is just not mounted right now.
     orphaned: list[str] = []
+    retired: list[str] = []
     try:
         repo_names = {d.name for d in skills_src.iterdir() if d.is_dir()}
         for entry in sorted(skills_dst.iterdir()):
             if entry.name in repo_names:
                 continue
             if _is_skill_link(entry) and not entry.exists():
-                orphaned.append(entry.name)
+                (retired if _is_retired_skill_link(entry, skills_src) else orphaned).append(entry.name)
     except OSError:
         pass
 
-    if not unlinked and not broken and not orphaned and not shadowed and not misdirected:
+    if not unlinked and not broken and not retired and not orphaned and not shadowed and not misdirected:
         return {"name": name, "status": "ok", "detail": f"all {sum(1 for d in skills_src.iterdir() if d.is_dir())} skills linked"}
 
     parts = []
@@ -8541,6 +8629,8 @@ def check_skill_symlinks() -> dict:
         parts.append(f"{len(broken)} dangling: {', '.join(broken[:4])}{'...' if len(broken) > 4 else ''}")
     if unlinked:
         parts.append(f"{len(unlinked)} unlinked: {', '.join(unlinked[:4])}{'...' if len(unlinked) > 4 else ''}")
+    if retired:
+        parts.append(f"{len(retired)} left by a removed skill: {', '.join(retired[:4])}{'...' if len(retired) > 4 else ''}")
     if orphaned:
         parts.append(f"{len(orphaned)} dangling not in this repo: {', '.join(orphaned[:4])}{'...' if len(orphaned) > 4 else ''}")
     if misdirected:
@@ -8588,6 +8678,7 @@ def check_skill_symlinks() -> dict:
         "_unlinked": unlinked,
         "_broken": broken,
         "_orphaned": orphaned,
+        "_retired": retired,
         # Deliberately NOT consumed by fix_skill_symlinks(): a real directory may
         # be an intentional local install someone is editing, and replacing it
         # with a symlink would discard that work silently. Reported only --
@@ -8599,7 +8690,7 @@ def check_skill_symlinks() -> dict:
 
 
 def fix_skill_symlinks(check: dict) -> dict:
-    """Create missing symlinks for unlinked skills (--fix handler)."""
+    """Create missing symlinks and remove those of retired skills (--fix handler)."""
     unlinked = check.get("_unlinked", [])
     broken = check.get("_broken", [])
     skills_src = Path(check.get("_skills_src", ""))
@@ -8620,9 +8711,20 @@ def fix_skill_symlinks(check: dict) -> dict:
             created.append(skill_name)
         except Exception as e:
             errors.append(f"{skill_name}: {e}")
+    removed: list[str] = []
+    for skill_name in check.get("_retired", []):
+        link = skills_dst / skill_name
+        try:
+            if _is_retired_skill_link(link, skills_src):
+                link.unlink()
+                removed.append(skill_name)
+        except OSError as e:
+            errors.append(f"{skill_name}: {e}")
     result = f"linked {len(created)}"
     if created:
         result += f" ({', '.join(created)})"
+    if removed:
+        result += f"; removed {len(removed)} left by a removed skill ({', '.join(removed)})"
     if errors:
         result += f"; errors: {'; '.join(errors)}"
     return {"name": "skill-symlinks", "status": "ok" if not errors else "warn", "detail": result}
@@ -8646,11 +8748,11 @@ def apply_skill_symlink_fixes(checks: list, stream=None) -> None:
     """
     out = stream if stream is not None else sys.stdout
     for c in checks:
-        if c["name"] == "skill-symlinks" and (c.get("_unlinked") or c.get("_broken")):
+        if c["name"] == "skill-symlinks" and (c.get("_unlinked") or c.get("_broken") or c.get("_retired")):
             result = fix_skill_symlinks(c)
             print(f"  {c['name']}: {result['detail']}", file=out)
             # RE-RUN the check instead of adopting the fixer's own verdict.
-            # `fix_skill_symlinks` repairs only `_unlinked`/`_broken`, and its
+            # `fix_skill_symlinks` repairs `_unlinked`/`_broken`/`_retired`, and its
             # status is computed solely from what it repaired — it is blind to
             # `_orphaned`, which it deliberately does not remove. Copying that
             # status over the check reported `ok` while a dangling link
@@ -9332,6 +9434,35 @@ def _park_reason_tally(kept) -> str:
     return ", ".join(f"{n} {r}" for r, n in sorted(counts.items()))
 
 
+def check_message_marks() -> dict:
+    """The Slack, Telegram and Discord bridges note each send on disk, flushed, before they post it. Where that fails they
+    hold every message back, for up to a day, and only then say that they could not deliver it."""
+    results = WORKSPACE_DIR / "results"
+    if not results.is_dir():
+        return {"name": "message-marks", "status": "ok", "detail": "no results folder yet"}
+    from proactive_recovery import try_a_mark
+    why, sure, links, locks = try_a_mark(results)
+    if not why and links and not locks:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"not sure: {results} is on a disk that has no file locks. The bridges send as usual, but if two of "
+                          "them run at once, one may take the other's mark away, and after a crash a message may come twice"}
+    if not why and links and (sure or os.name == "nt"):
+        return {"name": "message-marks", "status": "ok", "detail": "sends can be noted before they are made"}
+    if not why and not links:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"{results} is on a disk that has no links. The bridges answer as usual, and note a send the "
+                          "second way, by creating its mark. Messages of their own, reminders for example, wait: claiming "
+                          "one needs a link" + ("" if sure or os.name == "nt" else ". After a power cut an answer may come twice")}
+    if not why:
+        return {"name": "message-marks", "status": "warn",
+                "detail": f"{results} is on a disk that cannot flush folders, as some network folders. The bridges send as "
+                          "usual, but after a power cut a message may come twice"}
+    return {"name": "message-marks", "status": "warn",
+            "detail": f"the bridges send nothing: a send cannot be noted safely in {results} ({why}). The disk may "
+                      "be full, read-only or damaged, or a process hangs with the lock of the marks; each message waits up to a day and is then "
+                      "kept in results/undelivered/"}
+
+
 def check_proactive_quarantine() -> dict:
     """Report proactive bodies that were SAVED from deletion and then forgotten.
 
@@ -9572,6 +9703,11 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
         parts.append(f"{len(abandoned)} claimed body(ies) abandoned mid-send; "
                      f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
                      f"restart a consumer to run its startup .sending sweep")
+    folder = next((h for h in held if h[0] == "the task folder"), None)
+    if folder:
+        held.remove(folder)
+        parts.insert(0, f"the task folder can't be read (for {_age_hm(folder[1])}): answers wait and go out once it can; "
+                        "check the rights of tasks/ and tasks/archive/")
     if held:
         held.sort(key=lambda item: -item[1])
         what, age, why = held[0]
@@ -9596,7 +9732,7 @@ def _owner_private_holds(now: float, threshold_age_sec: int) -> tuple:
     for what, age, why in owner_private_holds.held(WORKSPACE_DIR, now):
         if what.startswith("proactive-"):
             reasons[what] = why
-        elif age >= threshold_age_sec or what == "the owner-notice ledger":
+        elif age >= threshold_age_sec or what in ("the owner-notice ledger", "the task folder"):
             held.append((what, age, why))
     return reasons, held
 
@@ -10410,7 +10546,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
     # On EACCES glob yields nothing and is_dir() either answers False or raises,
     # by version; iterdir raises on all, and only ENOENT means "nothing to park".
     try:
-        roots = sorted(p for p in results.iterdir() if p.name.startswith(".outbox"))
+        roots = sorted(p for p in results.iterdir() if p.name.startswith(".outbox")
+                       and not p.name.startswith(".outbox-result-files"))       # each answer names its own
     except FileNotFoundError:
         roots = []
     except OSError as exc:
@@ -10441,6 +10578,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
             continue
         for d in outbox.list_items(root, status="PARKED"):
             iid = str(d.get("item_id") or "?")
+            if d.get("item_id") and outbox.closed_without_it(root, iid):
+                continue
             gone = d.get("item_id") and outbox_cli.body_gone(root, iid, results)
             parked.append((root.name, iid, "body-gone" if gone else str(d.get("reason") or "")))
         for d in outbox.list_items(root, status="QUEUED"):
@@ -13850,6 +13989,10 @@ def run_all_checks() -> list[dict]:
     if _wiring:
         checks.append(_wiring)
 
+    _private = check_private_file_access()
+    if _private:
+        checks.append(_private)
+
     _card_clicks = check_decision_card_clicks()
     if _card_clicks:
         checks.append(_card_clicks)
@@ -13990,7 +14133,13 @@ def run_all_checks() -> list[dict]:
         if _should_skip_bridge(channel_name, env_path):
             continue
         import chat_bridges
+        import single_instance
         if not chat_bridges.configured(channels_dir, channel_name):
+            continue
+        # Before the process probe: that one also sees the other install's bridge and would call this one running.
+        _refused = single_instance.refused_words(name, WORKSPACE_DIR, _pid_alive)
+        if _refused:
+            checks.append({"name": name, "status": "warn", "detail": _refused})
             continue
         try:
             # Anchor to the script suffix; find_pids preserves anchors on every OS.
@@ -14182,6 +14331,9 @@ def run_all_checks() -> list[dict]:
             except OSError:
                 pass
 
+        if name == "slack-bridge" and status == "ok" and (WORKSPACE_DIR / "state" / "slack-may-post-twice.txt").exists():
+            status, detail = "warn", ("the installed slack_sdk may post a message twice after a cut connection; "
+                                      "install the version the bridge knows, or report it")
         _bridge_row = {"name": name, "status": status, "detail": detail}
         if bridge_veto:
             _bridge_row["restart_veto"] = bridge_veto
@@ -14295,6 +14447,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_orphaned_results())
     checks.append(check_held_no_consumer())
     checks.append(check_proactive_quarantine())
+    checks.append(check_message_marks())
     checks.append(check_stranded_destined_proactive())
     checks.append(check_stale_proactive_backlog())
     checks.append(check_task_watcher())

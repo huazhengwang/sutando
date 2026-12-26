@@ -37,6 +37,13 @@ from pathlib import Path
 _SRC = Path(__file__).resolve().parent
 _REPO = _SRC.parent
 
+if __name__ == "__main__":  # pragma: no cover — run by tests/bridge-start-args.test.py
+    # A declared worker's bridge runs this file under its launcher's command line: only flags are refused.
+    sys.path.insert(0, str(_SRC))
+    import bridge_args
+    bridge_args.check(sys.argv, "Usage: python3 src/remote-gateway-bridge.py\n\nStarts the gateway bridge. It takes no "
+                      "arguments; its settings are environment variables (packages/ag2-sparrow/README.md).", flags_only=True)
+
 # src/ first (workspace_default, util_paths), then the in-repo package root so
 # ``import ag2_sparrow`` resolves without an install step (same code the PyPI
 # dist ships; the in-repo copy is canonical for the live core).
@@ -718,6 +725,8 @@ def _ag2space_task_status(local_tid: str):
 
 
 TASK_STATUS = _ag2space_task_status
+# Watching is declared only where its playbook is: without it nothing tells the owner anything.
+OBSERVE_PLAYBOOK_INSTALLED = lambda: agent_triggers.observes(_REPO / "skills")  # noqa: E731,F821
 TASK_INTAKE_GATE = _intake_gate if not gateway_credential_sources.is_seat(os.environ) else None  # noqa: F821
 
 

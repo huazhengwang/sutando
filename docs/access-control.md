@@ -160,7 +160,10 @@ private; **No** records a false positive and republishes the exact result to the
 originating room. A bare Yes/No is accepted only as a reply to that review
 message; the explicit `Yes wr_…` / `No wr_…` form is also accepted in the same
 owner DM. Sender tier, owner MXID, DM room, and review id/reply event must all
-match. Review DMs, publication retries, and decision-result acknowledgements
+match. A review whose arrival could not be confirmed is told to the owner once, with its id: when the owner
+asks for it, show the record's `withheld_body` in the owner's DM only, where `Yes wr_…` / `No wr_…` then
+decides it. A release that may have been published, also one a crash interrupted, is not sent a second time: it
+stays `publish_pending`, and the log names the command to send it again. Review DMs, publication retries, and decision-result acknowledgements
 are durable and idempotent, so a retry neither spams the owner nor publishes the
 result twice.
 
@@ -180,7 +183,7 @@ result-file path: before the tier guard, both the live drain and the orphan
 sweep send an owner-mention result other than `[no-send]` / `[REPLIED]` /
 `[deduped:]` to the owner's DM (a `.to-ag2space` proactive file) and close the
 room's turn with `no_send` (rule:
-`policy/egress/result.owner_mention_result_refused_by_room`). The guard covers
+`policy/egress/result.result_refused_by_room`). The guard covers
 that path only: a core that posts directly through room_ops and then writes
 `[REPLIED]` is bound by the instruction alone.
 
@@ -191,6 +194,54 @@ An agent its owner appointed to watch a room (`room.watch.set`: the card becomes
 does not raise any tier: an unaddressed message carries its sender's `access_tier` (and
 `collaborator: true` only when the broker attests it), and is handled under that tier exactly as
 a mention from the same sender would be. `skills/room-watch/` is the playbook for such messages.
+
+A room can also be watched for the owner alone. The platform then marks each message that does not
+address the agent `watch_mode: observe`, written above `task:`, and `skills/room-observe/` is its
+playbook: the agent never answers in the room, and tells the owner in their DM only when somebody is
+looking for them or it needs their input, at most one DM per room per ten minutes. A value this engine
+does not know is read the same way, and nothing is reported from it. The server names the agent's owner at the
+message's arrival (`watched_for`, above `task:`); where it does not, nobody is told; a note is for that owner alone, and is discarded if the agent has another by then. The result-file guard above
+applies to every such task. Watching and who may ask are independent: a message there that addresses the
+agent carries `room_watch: observe` and is an ordinary task only with `sender_may_ask: true` and no
+`watch_mode: observe`; any other is context and starts no request, reply, status line or action. Without
+these headers, and with `answer`, nothing is different. The engine tells the
+platform it can do this (`watch-observe-v1`) only while the playbook is installed. The rule is
+`agent_triggers.read_only_message`.
+
+## This install's account, on the way out
+
+Which account the agent is signed in to is the owner's alone. `src/policy/egress/account_identity.py` checks
+results and our own tools' posts: the result guard all bridges share, a proactive message for another room,
+`result_publish.py`, and room_ops `say`, `mention`, `send` and `action execute`. **What the agent sends with
+another tool is not checked: the hosted MCP's `room.message.send` is the main way around it**, then mail,
+GitHub comments and uploads. For those the instruction in the task is what holds.
+
+It looks for the email address of the signed-in and saved accounts (spelled out, spaced, tagged, or with hidden
+or common look-alike characters too), the part before the @ from six letters on, and an organisation's name of more
+than one word, in the text, in an attached file's name and in attached text files. Who reads it comes from the task's headers and the room,
+never from the message. Only the owner's own DM is not checked; a room or channel he asks in is, and so is a task
+that does not say its reader, unless its room is the owner's checked DM. Nobody else's permission changes that.
+
+When somebody else asked, a known address is held whatever stands around it, unless their own request has it; the
+agent is told why and writes it again. A result with no task file, a note for another room and a room_ops post without
+`--task-file` count as asked by somebody else. For what the owner asks in a room, and for an address the request has,
+the words decide: his address is also a public contact and may sign his commits, so it then counts only beside words
+about an account, a login or the agent's own subscription ("on the Max plan", "20% left"), when the sender asked for an address or account, or when the message is little more
+than the address. The publisher refuses the first try with the reason and replaces a second one with one fixed
+line, sent where the first was going; room_ops refuses each try. Not checked: plan names and usage numbers on their own, an owner's
+answer in a Discord or Slack channel that a `[channel:]` line sends elsewhere past the publisher, login
+words in languages other than English and Chinese, images, PDFs, office files and archives, a text file past its
+first 1 MiB, a message's files past the first 50, look-alikes from rarer sets (Coptic, small capitals, Latin
+iota, palochka), and an address split over two messages, encoded, reversed, or given by its domain alone.
+
+## A non-owner asking which account or model
+
+Which account the agent is signed in to, its email, plan and usage are told to no one but the owner. A
+team member (a collaborator too) may be told the model's name and nothing more; a guest is told to ask the
+owner; only the owner switches either. A message that is only that short question is answered in code
+(`src/card_words.py`, also when the core is busy or at its limit). Every other message reaches the agent,
+however it mentions an account or a model, with the rule in its SYSTEM INSTRUCTIONS block
+(`OWNER_ONLY_RULE` in `src/policy/guardrail.py`): do the work it asks for, and keep to the rule.
 
 ## A non-owner asking to report a bug
 
