@@ -220,6 +220,7 @@ def main(argv=None) -> int:
         # Resolved once so a dry-run and the real spawn can never predict
         # two different runtimes for the same command.
         runtime = sw.resolve_runtime(a.repo, a.runtime or None)
+        sw.require_creatable(runtime)
     except sw.SpawnRefused as e:
         print(f"create-worker: {e}", file=sys.stderr)
         return REFUSED

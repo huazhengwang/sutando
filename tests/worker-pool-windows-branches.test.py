@@ -229,6 +229,25 @@ class StoreByPath(unittest.TestCase):
                 self.assertEqual(caught.exception.errno, errno.EOPNOTSUPP)
         pd.require_supported_drives(self.ws)
 
+    def test_a_claude_code_worker_is_refused_before_anything_is_made(self):
+        import create_worker
+        new, err = self.ws / "new", io.StringIO()
+        for runtime in ("claude", None):  # None: a core that runs Claude Code
+            with self.subTest(runtime=runtime), mock.patch.object(spawn_worker, "os", NtOs()), \
+                    mock.patch.object(spawn_worker, "core_runtime", return_value="claude"):
+                with self.assertRaisesRegex(spawn_worker.SpawnRefused, "aren't supported on Windows yet; use a Codex"):
+                    spawn_worker.spawn(new, REPO, runtime=runtime)
+                for more in ([], ["--dry-run"]):
+                    with mock.patch.object(create_worker, "preflight"), contextlib.redirect_stderr(err), \
+                            contextlib.redirect_stdout(err):
+                        code = create_worker.main(["--workspace", str(new), "--repo", str(REPO), *more,
+                                                   *(["--runtime", runtime] if runtime else [])])
+                    self.assertEqual(code, create_worker.REFUSED)
+        self.assertEqual(err.getvalue().count("use a Codex worker"), 4)
+        self.assertFalse(new.exists())
+        with mock.patch.object(spawn_worker, "os", types.SimpleNamespace(name="posix")):
+            spawn_worker.require_creatable("claude")
+
     def test_a_folder_in_short_use_is_waited_for(self):
         for busy, opens in ((3, True), (99, False)):
             with self.subTest(busy=busy), windows_files(busy=busy), mock.patch("time.sleep"):

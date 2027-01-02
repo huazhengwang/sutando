@@ -352,6 +352,13 @@ def core_runtime(repo, runner=_run) -> str:
     return ((r.stdout or "").strip() if r.returncode == 0 else "") or "claude"
 
 
+def require_creatable(runtime: str) -> None:
+    """Refuse a new worker whose end this host could never prove: on Windows only the Codex launcher
+    records the process that serves the session (`worker_server`)."""
+    if os.name == "nt" and runtime != "codex":
+        raise SpawnRefused("Claude Code workers aren't supported on Windows yet; use a Codex worker (--runtime codex)")
+
+
 def resolve_runtime(repo, runtime=None, runner=_run) -> str:
     """The one runtime decision a dry-run and a real spawn must share — an
     unsupported value refuses here so both paths refuse identically."""
@@ -572,6 +579,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
         if not cwd:
             cwd = (session.get("transcript") or {}).get("cwd", "")
     runtime = resolve_runtime(repo, runtime, runner)
+    if not resumed_id:
+        require_creatable(runtime)
     if runtime == "codex" and resume:
         raise SpawnRefused("Codex cannot resume without a recorded CLI session id")
     if existing_worker_id and runtime != "codex":
