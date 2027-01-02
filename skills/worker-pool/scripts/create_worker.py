@@ -36,6 +36,7 @@ for _p in (str(_SCRIPTS), str(_REPO / "src")):
         sys.path.insert(0, _p)
 
 import pool_advertise as pa  # noqa: E402
+import pool_delivery  # noqa: E402
 import pool_identity_request as pir  # noqa: E402
 import pool_roster as pr  # noqa: E402
 
@@ -91,6 +92,10 @@ def preflight(workspace, repo, room: str) -> None:
                       "run this from the core's session")
     if not Path(repo).is_dir():
         raise Refused(f"repo is not a directory: {repo}")
+    try:
+        pool_delivery.require_supported_drives(workspace)
+    except OSError as e:
+        raise Refused(f"the workspace can't hold a worker: {e}") from e
     if room is not None and not str(room).strip():
         raise Refused("--room was given but empty")
     try:

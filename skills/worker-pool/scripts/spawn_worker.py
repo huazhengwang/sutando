@@ -45,7 +45,6 @@ import pool_remedy_timer as prt  # noqa: E402
 import pool_roster as pr  # noqa: E402
 
 import tmux_probe  # noqa: E402
-import windows_process  # noqa: E402
 
 if sys.platform == "win32":  # a bare `bash` there can be the WSL launcher (src/host_bash.py)
     from host_bash import bash_exe  # noqa: E402
@@ -55,6 +54,7 @@ else:
 from terminal_session import TerminalSession, shell_line  # noqa: E402
 
 import worker_identity as wi  # noqa: E402
+import worker_server  # noqa: E402
 
 
 def launch_account(worker_id: str) -> tuple:
@@ -235,30 +235,26 @@ def per_instance_sentinel_supported(repo, runner=_run) -> bool:
 SERVER_END_S = 6.0  # how long an ended session's server may take to go
 
 
-def _server_gone(name: str) -> bool:
-    """Whether Windows runs no server of this session. Its multiplexer starts one process per session,
-    `... server -s <name> ...`, and leaves a session whose server is too busy to answer out of its list."""
+def _server_gone(workspace, name: str) -> bool:
+    """Whether the server recorded for this worker's session has ended (`worker_server`), waiting a little
+    for one that runs. A session whose server is too busy to answer is missing from the session list."""
     until = time.monotonic() + SERVER_END_S
     while True:
-        rows = windows_process.processes()
-        if rows is None:
-            return False
-        lines = (windows_process.command_line(pid) for pid, _, _ in rows)
-        if not any((windows_process.split_command_line(line) or [])[1:4] == ["server", "-s", name]
-                   for line in lines if line and name in line):
-            return True
-        if time.monotonic() >= until:
-            return False
+        gone = worker_server.gone(workspace, name.removeprefix(wi.tmux_session_name("")))
+        if gone is not False or time.monotonic() >= until:
+            return bool(gone)
         time.sleep(0.2)
 
 
-def session_probe(name: str, socket=None, runner=_run) -> tuple:
+def session_probe(name: str, socket=None, runner=_run, *, workspace=None, server=True) -> tuple:
     """("exists" | "absent" | "unknown", detail). `=name` is exact: without it
     tmux prefix-matches and a short id resolves to a different worker.
 
     Absence is the shared probe's POSITIVE message match, never the exit code:
     tmux exits 1 for a refused client too, and reading that as absent is what
-    lets a rollback delete a worker that may be running.
+    lets a rollback delete a worker that may be running. On Windows that also takes the end of the
+    server process recorded in `workspace`; `server=False` is for a worker that never ran and for a
+    session that is no worker's own (its watcher, the core).
     """
     socket = spelled_socket(socket)
     try:
@@ -278,16 +274,17 @@ def session_probe(name: str, socket=None, runner=_run) -> tuple:
                        capture_output=True, text=True))
     if verdict is True:
         return "exists", ""
-    if verdict is False and os.name == "nt" and not _server_gone(name):
-        return "unknown", "tmux does not name the session, but its server process was not seen to end"
+    if verdict is False and server and os.name == "nt" and not _server_gone(workspace, name):
+        return "unknown", ("tmux does not name the session, but its server process is not known to have ended; "
+                           "for a Codex worker, restarting Windows settles that (Restart, not Shut down)")
     if verdict is False:
         return "absent", err.strip()
     return "unknown", f"tmux exited {rc}: {err.strip() or '(no message)'}"
 
 
-def session_state(name: str, socket=None, runner=_run) -> str:
+def session_state(name: str, socket=None, runner=_run, *, workspace=None, server=True) -> str:
     """"exists" | "absent" | "unknown", from `session_probe`."""
-    return session_probe(name, socket, runner)[0]
+    return session_probe(name, socket, runner, workspace=workspace, server=server)[0]
 
 
 def pane_pid(name: str, socket=None, runner=_run) -> int | None:
@@ -342,10 +339,10 @@ def start_worker_beat(workspace, worker_id: str, watch_pid: int, *,
     return True
 
 
-def session_exists(name: str, socket=None, runner=_run) -> bool:
+def session_exists(name: str, socket=None, runner=_run, *, workspace=None) -> bool:
     """Kept for callers that only ask the yes/no question; "unknown" is not a
     "no", so it answers True and they refuse rather than proceed."""
-    return session_state(name, socket, runner) != "absent"
+    return session_state(name, socket, runner, workspace=workspace) != "absent"
 
 
 def core_runtime(repo, runner=_run) -> str:
@@ -554,6 +551,12 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
     the only part that starts reading.
     """
     socket = spelled_socket(socket)
+    if os.name == "nt":  # the launcher works from another folder, and both must record in one place
+        workspace = os.path.abspath(workspace)
+    try:
+        pd.require_supported_drives(workspace)
+    except OSError as e:
+        raise SpawnRefused(f"the workspace can't hold a worker: {e}") from e
     # Rooms are bound to a worker's id and inbox, so re-minting either would
     # leave every binding pointing at nothing. Only the run is new.
     resumed_id = wi.worker_for_session(workspace, resume) if resume else None
@@ -601,7 +604,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
     name = p["tmux"]["session_name"]
     # One launch per session name: a competing spawn must not register a run or write its files.
     with launch_lock(workspace, name):
-        state, detail = session_probe(name, socket, runner)
+        state, detail = session_probe(name, socket, runner, workspace=workspace,
+                                      server=bool(existing_worker_id or resumed_id))
         if state == "exists":
             raise SpawnRefused(f"tmux session {name!r} already exists")
         if state != "absent":
@@ -621,6 +625,8 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
             rec = wi.create_worker(workspace, runtime=runtime, cwd=str(cwd or repo),
                                    host=host_name(), session_id=session_id,
                                    tmux_socket=socket, worker_id=worker_id)
+            if os.name == "nt" and runtime == "codex":
+                worker_server.never_started(workspace, worker_id)
         Path(p["delivery_dir"]).mkdir(parents=True, exist_ok=True)
 
         # start-cli prefers RESUME, so an INHERITED one would beat the SESSION_ID a
@@ -638,7 +644,7 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
         before = launch_account(rec["worker_id"]) if runtime == "claude" else None
         started_on = launch_model(workspace, rec["worker_id"], before[1]) if before else None
         r = runner(p["launcher_argv"], env=env)
-        if r.returncode == LAUNCH_LOST and session_probe(name, socket, runner)[0] == "exists":
+        if r.returncode == LAUNCH_LOST and session_probe(name, socket, runner, workspace=workspace)[0] == "exists":
             # Another launch holds the session name: this run never started, so it must not stay the open one.
             wi.end_incarnation(workspace, worker_id, (run or rec)["incarnation_id"], "superseded")
             raise SpawnRefused(f"another launch holds tmux session {name!r}; this attempt did not start")
@@ -646,7 +652,7 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
             why = (r.stderr or "").strip()
             # A non-zero launcher may still have started the session (a readiness
             # probe that times out); deleting then would strip a live worker.
-            after, detail = session_probe(name, socket, runner)
+            after, detail = session_probe(name, socket, runner, workspace=workspace)
             if after != "absent":
                 if runtime == "claude":
                     record_launch_account(workspace, name, settled_launch(before, launch_account(rec["worker_id"])),

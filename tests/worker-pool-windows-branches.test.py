@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.fake_kernel32 import windows_files  # noqa: E402
 isolate_os_environ()
 
 import contextlib, ctypes, errno, importlib.util, io, os, shutil, subprocess  # noqa: E401, E402
@@ -23,6 +24,7 @@ import pool_delivery as pd, spawn_worker  # noqa: E401, E402
 import launch_hooks, pool_device_connect, pool_identity_request, worker_bootstrap  # noqa: E401, E402
 
 W = "w1"
+HELD_KERNEL32, HELD_ERROR = pd.held_path._kernel32, pd.held_path._error
 WITH_LOCKS = ("pool_account_move", "pool_advertise", "pool_delivery", "pool_manage", "pool_pr_route", "pool_remedy",
               "pool_room_handoff", "pool_roster", "pool_router", "pool_sessions", "spawn_worker", "worker_identity")
 
@@ -89,6 +91,17 @@ class StoreByPath(unittest.TestCase):
                   mock.patch.object(pd, "fcntl", file_lock.FLOCK or file_lock._Flock())):
             p.start()
             self.addCleanup(p.stop)
+        files = windows_files()
+        self.kernel = files.__enter__()
+        self.addCleanup(files.__exit__, None, None, None)
+
+    def assert_nothing_is_held(self):
+        if self.kernel:
+            self.assertEqual(self.kernel.open, {})
+        for folder in (self.inbox, self.ws / "deliveries"):
+            moved = folder.with_name("moved")
+            folder.rename(moved)
+            moved.rename(folder)
 
     def link(self, at: Path) -> Path:
         elsewhere = self.ws / "elsewhere"
@@ -111,7 +124,7 @@ class StoreByPath(unittest.TestCase):
             with open(self.inbox / pd.LOCK_NAME, "a+b") as other:
                 held.append(not file_lock.try_lock_fd(other.fileno()))
         with pd.arbitration(self.ws, W, _after_lock=seen) as folder:
-            self.assertEqual(folder, str(self.inbox))
+            self.assertTrue(os.path.samefile(folder, self.inbox))
         self.assertEqual(held, [True])
         taken = pd.accept(sentinel)
         self.assertEqual((taken.exists(), sentinel.exists()), (True, False))
@@ -128,18 +141,124 @@ class StoreByPath(unittest.TestCase):
         self.assertEqual(caught.exception.errno, errno.ELOOP)
 
     def test_a_lock_that_is_no_file_is_refused(self):
-        real = os.fstat
-        folder = types.SimpleNamespace(st_mode=0o040755)
-        with mock.patch.object(pd.os, "fstat", lambda fd: folder), self.assertRaises(OSError) as caught:
+        (self.inbox / pd.LOCK_NAME).mkdir()
+        with self.assertRaises(OSError):
             with pd.arbitration(self.ws, W):
                 self.fail("entered without a lock")
-        self.assertEqual(caught.exception.errno, errno.EINVAL)
-        self.assertIsNotNone(real)
+        self.assert_nothing_is_held()
+
+    def test_a_hand_over_that_fails_lets_go_of_every_folder(self):
+        (self.ws / "tasks" / "task-1.txt").write_text("id: task-1\ntask: x\n")
+        (self.inbox / "task-1.txt").write_bytes(b"")
+
+        def fail(*_a, **_k):
+            raise OSError(errno.EIO, "the drive failed")
+        for what, act in (("rename", lambda: pd.accept(self.inbox / "task-1.txt")),
+                          ("replace", lambda: pd.mark_done(self.ws, W, "task-1", published=False)),
+                          ("unlink", lambda: pd.clear_pending(self.ws, W, "task-1")),
+                          ("listdir", lambda: pd.prune_archive(self.ws, W))):
+            (self.inbox / pd.ARCHIVE_DIR).mkdir(exist_ok=True)
+            with self.subTest(what=what):
+                with mock.patch.object(pd.os, what, fail), self.assertRaises(OSError):
+                    act()
+                self.assert_nothing_is_held()
+        with self.assertRaises(OSError), pd.arbitration(self.ws, W, _after_lock=fail):
+            self.fail("entered")
+        self.assert_nothing_is_held()
+
+    def test_a_folder_or_lock_exchanged_under_the_lock_is_refused(self):
+        for what in ("inbox", "lock"):
+            with self.subTest(what=what):
+                target = self.inbox if what == "inbox" else self.inbox / pd.LOCK_NAME
+                real = pd.fcntl.flock
+
+                def exchange(fd, flags):
+                    real(fd, flags)
+                    if flags & pd.fcntl.LOCK_EX:
+                        target.rename(target.with_name(f"old-{what}"))
+                        target.mkdir() if what == "inbox" else target.write_bytes(b"")
+                with mock.patch.object(pd.fcntl, "flock", exchange), self.assertRaises(OSError) as caught:
+                    with pd.arbitration(self.ws, W):
+                        self.fail("entered another folder")
+                if self.kernel:
+                    self.assertEqual(caught.exception.errno, errno.ESTALE)
+                else:  # Windows itself refuses the exchange
+                    self.assertEqual(caught.exception.winerror in (5, 32), True, caught.exception)
+                self.assert_nothing_is_held()
+
+    def test_a_record_goes_into_this_workers_own_folder_only(self):
+        pend = pd.mark_done(self.ws, W, "task-1", published=False)
+        self.assertTrue(pend.exists())
+        done = pd.mark_done(self.ws, W, "task-1", published=True)
+        self.assertEqual((done.exists(), pend.exists()), (True, False))
+        done.unlink()
+        elsewhere = self.link(pend.parent)
+        (elsewhere / pend.name).write_bytes(b"")
+        for act in (lambda: pd.mark_done(self.ws, W, "task-1", published=False),
+                    lambda: pd._drop_record(pend)):
+            with self.assertRaises(OSError) as caught:
+                act()
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+        self.assertEqual(os.listdir(elsewhere), [pend.name])
+        self.assert_nothing_is_held()
+
+    def test_a_finished_record_and_the_one_it_replaces_change_under_one_hold(self):
+        pend = pd.mark_done(self.ws, W, "task-1", published=False)
+        real, held = pd._record_dir, []
+
+        def once(path):
+            held.append(path.name)
+            return real(path)
+        with mock.patch.object(pd, "_record_dir", once):
+            done = pd.mark_done(self.ws, W, "task-1", published=True)
+        self.assertEqual((held, done.exists(), pend.exists()), ([done.name], True, False))
+
+    def test_a_drive_that_is_not_ntfs_is_named_and_nothing_is_made(self):
+        import create_worker
+        for kw, name in (({"drive": "ReFS"}, "ReFS"), ({"root": "\\\\?\\UNC\\"}, "a network drive"),
+                         ({"drive": ""}, "unknown file system")):
+            with self.subTest(name=name), windows_files(**kw):
+                new = self.ws / "new"
+                with self.assertRaisesRegex(create_worker.Refused, f"this drive isn't supported yet .{name}"):
+                    create_worker.preflight(new, REPO, None)
+                with self.assertRaisesRegex(spawn_worker.SpawnRefused, "this drive isn't supported yet"):
+                    spawn_worker.spawn(new, REPO, runtime="codex")
+                self.assertFalse(new.exists())
+                with self.assertRaises(OSError) as caught, pd.arbitration(self.ws, W):
+                    self.fail("entered")
+                self.assertEqual(caught.exception.errno, errno.EOPNOTSUPP)
+        pd.require_supported_drives(self.ws)
+
+    def test_a_folder_in_short_use_is_waited_for(self):
+        for busy, opens in ((3, True), (99, False)):
+            with self.subTest(busy=busy), windows_files(busy=busy), mock.patch("time.sleep"):
+                if opens:
+                    pd.held_path.folder(self.inbox).close()
+                else:
+                    self.assertRaises(OSError, pd.held_path.folder, self.inbox)
+
+    def test_windows_is_asked_through_the_systems_own_library(self):
+        k32, held = mock.Mock(), pd.held_path
+        with mock.patch.object(ctypes, "WinDLL", lambda *a, **k: k32, create=True):
+            self.assertIs(HELD_KERNEL32.__wrapped__(), k32)
+        self.assertEqual(len(k32.CreateFileW.argtypes), 7)
+        k32.configure_mock(**{f"{call}.return_value": 0 for call in (
+            "GetFileInformationByHandleEx", "GetFinalPathNameByHandleW", "GetVolumeInformationByHandleW")})
+        with mock.patch.object(ctypes, "get_last_error", lambda: 5, create=True), \
+                mock.patch.object(ctypes, "FormatError", lambda code: "Access is denied. ", create=True), \
+                mock.patch.object(held, "_kernel32", lambda: k32), mock.patch.object(held, "_error", HELD_ERROR):
+            for ask in (lambda: held._ask(1, 9, 8, "p"), lambda: held._real_path(1, "p"),
+                        lambda: held._require_ntfs(1, "p")):
+                with self.assertRaises(OSError) as caught:
+                    ask()
+                self.assertEqual(caught.exception.strerror, "Access is denied.")
 
     def test_the_archive_is_made_pruned_and_never_followed(self):
         self.assertEqual(pd.prune_archive(self.ws, W), [], "no archive yet")
-        archive = Path(pd._open_archive(str(self.inbox)))
-        self.assertEqual(archive, self.inbox / pd.ARCHIVE_DIR)
+        held = pd._open_archive(str(self.inbox))
+        archive = self.inbox / pd.ARCHIVE_DIR
+        self.assertTrue(os.path.samefile(held, archive))
+        held.close()
         old = archive / "task-1.txt"
         old.write_bytes(b"")
         os.utime(old, (1, 1))
@@ -147,11 +266,11 @@ class StoreByPath(unittest.TestCase):
         archive.rmdir()
         archive.write_text("a file")
         with self.assertRaises(NotADirectoryError):
-            pd._archive_path(str(self.inbox))
+            pd._open_dir(pd.ARCHIVE_DIR, str(self.inbox))
         archive.unlink()
         self.link(archive)
         with self.assertRaises(OSError) as caught:
-            pd._archive_path(str(self.inbox))
+            pd._open_archive(str(self.inbox))
         self.assertEqual(caught.exception.errno, errno.ELOOP)
 
     def test_the_entry_itself_is_judged(self):
@@ -162,7 +281,6 @@ class StoreByPath(unittest.TestCase):
         self.assertEqual(pd.regular_file_state(self.ws / "none"), "absent")
         with mock.patch.object(pd.os, "lstat", side_effect=PermissionError("no")):
             self.assertEqual(pd.regular_file_state(file), "unknown")
-        self.assertFalse(pd._is_link(self.ws / "none"))
 
     def test_a_rename_replaces_only_where_it_was_asked_to(self):
         a, b = self.ws / "a", self.ws / "b"
@@ -246,6 +364,69 @@ class Commands(unittest.TestCase):
                         worker_lane.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, said, b"")):
                     self.assertEqual(worker_lane.handler_lookup(d), (name, ""))
                     self.assertEqual(worker_lane.handler_runner(name), runner or [worker_lane_bash()])
+
+    def test_the_lane_and_the_watcher_run_a_python_handler_with_the_same_python(self):
+        watcher = (REPO / "src/watch-tasks-stream.sh").read_text(encoding="utf-8")
+        start = watcher.index("if ! sutando_host_windows || [ ! -f")
+        choose = watcher[start:watcher.index("\nfi\n", start) + 4]
+        case = next(line for line in watcher.splitlines() if 'in *.[pP][yY])' in line)
+        with tempfile.TemporaryDirectory() as d:
+            one, two = (Path(d) / name for name in ("one python", "two python"))
+            one.write_bytes(b""), two.write_bytes(b"")
+            for env, want in (({"SUTANDO_PY_BIN": one.as_posix(), "SUTANDO_PY": two.as_posix()}, one),
+                              ({"SUTANDO_PY": two.as_posix()}, two),
+                              ({"SUTANDO_PY_BIN": d + "/gone", "SUTANDO_PY": two.as_posix()}, two)):
+                for handler, direct in (("/h/ROUTE.PY", False), ("/h/route.py", False), ("/h/route.sh", True)):
+                    with self.subTest(env=env, handler=handler), mock.patch.dict(os.environ, env), \
+                            mock.patch.object(worker_lane, "os", NtOs()):
+                        # `require_python` takes SUTANDO_PY first (scripts/python-binary.sh).
+                        got = subprocess.run([worker_lane_bash(), "-c", (
+                            'sutando_host_windows() { return 0; }; require_python() { printf %s "$SUTANDO_PY"; }\n'
+                            f'__REPO_ROOT=r\n{choose}handler="$1"; HANDLER_COMMAND=("$handler")\n{case}\n'
+                            'printf "%s\\n" "${HANDLER_COMMAND[@]}"'), "x", handler],
+                            capture_output=True, text=True, env=dict(os.environ))
+                        lane = worker_lane.handler_runner(handler)
+                        self.assertEqual(got.stdout.splitlines(), [*([] if direct else [want.as_posix()]), handler],
+                                         got.stderr)
+                        self.assertEqual(lane, [worker_lane_bash()] if direct else [want.as_posix()])
+
+    def test_with_no_python_named_the_lane_asks_the_watchers_own_resolver(self):
+        found = subprocess.run([worker_lane_bash(), "-c", '. "$1/scripts/python-binary.sh"; resolve_python "$1"', "x",
+                                REPO.as_posix()], capture_output=True, text=True, env=dict(os.environ)).stdout
+        none = mock.patch.dict(os.environ, {"SUTANDO_PY_BIN": "", "SUTANDO_PY": ""})
+        for answer, want in ((None, found), (OSError("no shell"), sys.executable),
+                             (subprocess.CompletedProcess([], 1, b"", b""), sys.executable)):
+            worker_lane._resolved_python.cache_clear()
+            self.addCleanup(worker_lane._resolved_python.cache_clear)
+            how = {"side_effect": answer} if isinstance(answer, Exception) else {"return_value": answer}
+            with none, mock.patch.object(worker_lane.subprocess, "run", **how) if answer else contextlib.nullcontext():
+                got = worker_lane.handler_python()
+            self.assertTrue(os.path.samefile(got, want) if os.name != "nt" else os.path.isfile(got), (got, want))
+
+    def test_a_handler_with_an_accent_in_its_path_is_found_in_any_locale(self):
+        with tempfile.TemporaryDirectory() as d:
+            handler = Path(d) / "caf\u00e9 \u4e2d" / "route.sh"
+            handler.parent.mkdir()
+            handler.write_text("#!/bin/sh\n", encoding="utf-8")
+            handler.chmod(0o755)
+            (Path(d) / "c.json").write_text('{"handler": "%s"}' % handler.as_posix(), encoding="utf-8")
+            for locale in ("C", "en_US.ISO8859-1", "en_US.UTF-8"):
+                got = subprocess.run([worker_lane_bash(), "-c", '. "$1"; read_task_event_handler_config "$2"', "x",
+                                      (REPO / "src/agent/task-event-handler-lookup.sh").as_posix(),
+                                      (Path(d) / "c.json").as_posix()], capture_output=True,
+                                     env=dict(os.environ, LC_ALL=locale, SUTANDO_PY_BIN=Path(sys.executable).as_posix()))
+                self.assertEqual((got.returncode, got.stdout), (0, handler.as_posix().encode() + b"\n"), (locale, got.stderr))
+
+    def test_only_an_exact_1_lets_a_worker_act_as_the_core(self):
+        helper = (REPO / "skills/worker-pool/scripts/worker-mcp-credential.sh").as_posix()
+        for answer, passed in (("1", True), ("", False), ("0", False), ("11", False), ("1 x", False),
+                               ("Traceback", False), ("warning\n1", False)):
+            # "python": the first call answers, the second shows the arguments it was given.
+            script = ('. "$1"; py() { case "$1" in -c) printf "%s" "$ANSWER" ;; *) printf "%s\n" "$@" ;; esac; }\n'
+                      'worker_mcp_credential /r py w')
+            got = subprocess.run([worker_lane_bash(), "-c", script, "x", helper], capture_output=True, text=True,
+                                 env=dict(os.environ, ANSWER=answer))
+            self.assertEqual("--allow-core" in got.stdout.split(), passed, (answer, got.stdout, got.stderr))
 
 
 def worker_lane_bash() -> str:

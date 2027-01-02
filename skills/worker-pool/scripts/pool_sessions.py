@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 try:
     import fcntl
 except ModuleNotFoundError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
@@ -136,7 +137,7 @@ def sessions(workspace, probe=None) -> list:
     if not roster:
         return []
     # Resolved per call, so a test's injected prober is the one that runs.
-    probe = probe or spawn_worker.session_probe
+    probe = probe or functools.partial(spawn_worker.session_probe, workspace=workspace)
     rows = []
     for worker_id, row in sorted((roster.get("workers") or {}).items()):
         row = row or {}

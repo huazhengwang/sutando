@@ -40,6 +40,7 @@ and returns its live tasks and results to the shared folders. Both are idempoten
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
 import os
 import re
@@ -63,6 +64,25 @@ class RecordUnreadable(Exception):
     """The connection record could not be read: whether an agent is a worker's is unknown."""
 
 
+def handler_python() -> str:
+    """The Python a declared handler is looked up and, on Windows, run with: the one the task watcher
+    takes too (SUTANDO_PY_BIN, SUTANDO_PY, then scripts/python-binary.sh's choice), else this process's own."""
+    named = (os.environ.get(key) or "" for key in ("SUTANDO_PY_BIN", "SUTANDO_PY"))
+    return next((path for path in named if os.path.isfile(path)), None) or _resolved_python() or sys.executable
+
+
+@functools.lru_cache(maxsize=None)
+def _resolved_python() -> str:
+    from util_paths import bash_exe
+    find = '. "$1/scripts/python-binary.sh" && . "$1/src/agent/host-proc.sh" && sutando_native_path "$(resolve_python "$1")"'
+    try:
+        found = subprocess.run([bash_exe(), "-c", find, "python", _REPO.as_posix()], capture_output=True,
+                               timeout=ROUTE_TIMEOUT_S).stdout.decode("utf-8", "replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return next((path for path in (found, found + ".exe") if found and os.path.isfile(path)), "")
+
+
 def handler_lookup(workspace) -> "tuple[str, str]":
     """(the core's declared task-event handler, ''); ('', '') when provably none is declared (no pin, no
     config file); ('', why) when the lookup failed or a declared one is unusable."""
@@ -70,7 +90,7 @@ def handler_lookup(workspace) -> "tuple[str, str]":
     cfg = task_event_handler_config_path(Path(workspace) / "state")
     windows = os.name == "nt"
     # Windows: the lookup's interpreter is named (no python3 there), and bare `bash` may be WSL.
-    env = {**os.environ, "SUTANDO_PY_BIN": os.environ.get("SUTANDO_PY_BIN") or sys.executable} if windows else None
+    env = {**os.environ, "SUTANDO_PY_BIN": handler_python()} if windows else None
     try:
         out = subprocess.run([bash_exe(), "-c", 'source "$1" && task_event_handler "$2"', "lane-route",
                               str(HANDLER_LOOKUP), str(cfg)], capture_output=True, timeout=10, env=env)
@@ -92,7 +112,7 @@ def handler_runner(handler: str) -> "list[str]":
     if os.name != "nt":
         return []
     from util_paths import bash_exe
-    return [sys.executable] if handler.lower().endswith(".py") else [bash_exe()]
+    return [handler_python()] if handler.lower().endswith(".py") else [bash_exe()]
 
 
 def declared_handler(workspace) -> str:

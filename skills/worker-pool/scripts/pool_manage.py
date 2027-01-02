@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 try:
     import fcntl
 except ModuleNotFoundError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
@@ -156,7 +157,8 @@ def stop_sessions(workspace, worker_id, *, runner=subprocess.run) -> dict:
     seat = wi.tmux_session_name(worker_id)
     out = {}
     for name in [seat + s for s in COMPANION_SUFFIXES] + [seat]:
-        if sw.session_state(name, socket, runner=runner) == "absent":
+        ask = functools.partial(sw.session_state, name, socket, runner=runner, workspace=workspace, server=name == seat)
+        if ask() == "absent":
             out[name] = "absent"
             continue
         try:
@@ -164,7 +166,7 @@ def stop_sessions(workspace, worker_id, *, runner=subprocess.run) -> dict:
                    capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             pass
-        out[name] = "killed" if sw.session_state(name, socket, runner=runner) == "absent" else "unknown"
+        out[name] = "killed" if ask() == "absent" else "unknown"
     return out
 
 
@@ -519,7 +521,7 @@ def reseat(workspace, repo, target, *, runner=subprocess.run, spawn=None) -> dic
         return {**base, "result": "skipped", "why": "stopped or retired; it starts as its new identity when enabled"}
     socket = sup.run_socket(workspace, wid)
     seat = wi.tmux_session_name(wid)
-    if socket is None or sw.session_state(seat, socket, runner=runner) != "exists":
+    if socket is None or sw.session_state(seat, socket, runner=runner, workspace=workspace) != "exists":
         return {**base, "result": "skipped", "why": "no seat running; it starts as its new identity"}
     _not_self(wid, False)
     owed = _outstanding(workspace, wid)
@@ -580,7 +582,8 @@ def listing(workspace, *, runner=subprocess.run) -> list:
         if not isinstance(row, dict):
             continue
         socket = sup.run_socket(workspace, wid)
-        state = sw.session_state(wi.tmux_session_name(wid), socket, runner=runner) if socket else "absent"
+        state = (sw.session_state(wi.tmux_session_name(wid), socket, runner=runner, workspace=workspace)
+                 if socket else "absent")
         rows.append({"worker_id": wid, "name": pr.display_label(row, wid),
                      "state": row.get("state"), "paused": sup.is_paused(workspace, wid),
                      "session_alive": {"exists": True, "absent": False}.get(state),
@@ -648,7 +651,8 @@ def retry(workspace, repo, target, *, runner=subprocess.run, spawn=None, parked_
     out = None
     try:
         socket = sup.run_socket(workspace, wid)
-        alive = socket is not None and sw.session_state(wi.tmux_session_name(wid), socket, runner=runner) == "exists"
+        alive = socket is not None and sw.session_state(
+            wi.tmux_session_name(wid), socket, runner=runner, workspace=workspace) == "exists"
         if auto and not alive:
             out = {**base, "result": "skipped", "why": "it has no live session"}
             return out

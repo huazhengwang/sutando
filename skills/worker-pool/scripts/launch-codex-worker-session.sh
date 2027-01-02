@@ -232,10 +232,36 @@ if [ "$CODEX_SEAT_ON" = 1 ]; then
   exit 0
 fi
 # <<< codex-app-server-seat
+# Windows: which process serves this session, saved with its start time (worker_server.py). Only its end,
+# seen there, lets the pool take this worker's session for gone.
+server_record() {
+  "$WORKER_PY" "$(sutando_native_path "$REPO/skills/worker-pool/scripts/worker_server.py")" \
+    --workspace "$SUTANDO_WORKSPACE_DIR" --worker "$SUTANDO_INSTANCE_ID" "$@"
+}
+save_server() {
+  local tries answer
+  for ((tries = 10; tries > 0; tries--)); do
+    # Named too: the multiplexer can answer for another session when this one is gone.
+    answer="$(tmux -S "$SOCKET" display-message -p -t "=$SESSION" '#{pid} #{session_name}' 2>/dev/null)" || answer=""
+    answer="${answer%$'\r'}"
+    if [ "${answer#* }" = "$SESSION" ]; then server_record started "${answer%% *}" && return; fi
+    sleep 0.5
+  done
+  return 1
+}
+if sutando_host_windows && ! server_record starting; then
+  echo "launch-codex-worker-session: could not record the start of $SESSION; not starting it" >&2
+  exit 1
+fi
 if ! tmux -S "$SOCKET" new-session -d -s "$SESSION" "${ENV_ARGS[@]}" \
     "${SUTANDO_PANE_EXEC[@]}" "${CODEX_ARGS[@]}" "$BOOT_PROMPT"; then
   echo "launch-codex-worker-session: another launch holds $SESSION" >&2
   exit 75
+fi
+if sutando_host_windows && ! save_server; then
+  tmux -S "$SOCKET" kill-session -t "=$SESSION" 2>/dev/null || true
+  echo "launch-codex-worker-session: could not save which process serves $SESSION; it was ended again" >&2
+  exit 1
 fi
 # >>> codex-app-server-seat
 # This TUI launch won the session name: an earlier seat's declaration would keep its pane read-only.

@@ -14,6 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _helpers.fake_kernel32 import windows_files
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ
 
 isolate_os_environ()
@@ -27,6 +28,7 @@ import pool_delivery as pd
 import pool_router
 import spawn_worker
 import tmux_probe
+import worker_server
 from delivery import task_dispatch
 from host_bash import bash_exe
 
@@ -61,7 +63,7 @@ class PlanTests(unittest.TestCase):
 
 
 class SessionProbeTests(unittest.TestCase):
-    def probe(self, os_name, listing, server=lambda _name: True):
+    def probe(self, os_name, listing, gone=lambda _ws, _name: True, **kw):
         calls = []
 
         def runner(argv, **_kw):
@@ -71,8 +73,8 @@ class SessionProbeTests(unittest.TestCase):
             return listing
 
         with mock.patch.object(tmux_probe.os, "name", os_name), \
-                mock.patch.object(spawn_worker, "_server_gone", server):
-            state = spawn_worker.session_probe("sutando-worker-x", "sock", runner)[0]
+                mock.patch.object(spawn_worker, "_server_gone", gone):
+            state = spawn_worker.session_probe("sutando-worker-x", "sock", runner, **kw)[0]
         return state, calls
 
     def test_a_silent_exit_1_is_absent_only_when_the_windows_session_list_agrees(self):
@@ -87,26 +89,50 @@ class SessionProbeTests(unittest.TestCase):
 
     def test_a_session_whose_server_runs_is_never_absent(self):
         others = subprocess.CompletedProcess([], 0, "sutando-core\n", "")
-        self.assertEqual(self.probe("nt", others, lambda name: name != "sutando-worker-x")[0], "unknown")
+        self.assertEqual(self.probe("nt", others, lambda _ws, name: name != "sutando-worker-x")[0], "unknown")
+        # A worker that never ran has no server to ask about.
+        self.assertEqual(self.probe("nt", others, lambda _ws, _name: False, server=False)[0], "absent")
 
-    def test_a_sessions_server_is_known_by_its_arguments(self):
+    def test_a_running_server_is_waited_for_and_only_its_end_counts(self):
         name = "sutando-worker-" + SEAT
-        server = f"tmux.exe server -s {name} -c x"
-        others = {1: None, 2: f"powershell -Command tmux has-session -t {name}", 3: f"tmux.exe server -s {name}-watcher",
-                  4: f"tmux.exe server -s other -d {name}"}
-        for lines, gone in (([others], True), ([{**others, 5: server}, others], True),
-                            ([{**others, 5: server}] * 9, False), ([None], False)):
-            with self.subTest(gone=gone, looks=len(lines)):
-                tables, clock = iter(lines), iter(range(99))
-                now = {}
+        for answers, gone in (([True], True), ([False, False, True], True), ([False] * 9, False), ([None], False)):
+            looks, clock = iter(answers), iter(range(99))
+            with self.subTest(answers=answers), \
+                    mock.patch.object(worker_server, "gone", lambda ws, worker: (ws, worker) == ("ws", SEAT) and next(looks)), \
+                    mock.patch.object(spawn_worker, "time", mock.Mock(monotonic=lambda: next(clock) * 2.0)):
+                self.assertIs(spawn_worker._server_gone("ws", name), gone)
 
-                def processes():
-                    now["table"] = next(tables)
-                    return None if now["table"] is None else [(pid, 0, 0) for pid in now["table"]]
-                with mock.patch.multiple(spawn_worker.windows_process, processes=processes,
-                                         command_line=lambda pid: now["table"][pid], split_command_line=str.split), \
-                        mock.patch.object(spawn_worker, "time", mock.Mock(monotonic=lambda: next(clock) * 2.0)):
-                    self.assertIs(spawn_worker._server_gone(name), gone)
+    def test_every_way_to_ask_names_the_workspace_and_a_companion_has_no_record(self):
+        import pool_manage
+        seen = []
+
+        def gone(workspace, name):
+            seen.append((workspace, name))
+            return True
+        others = lambda argv, **_kw: subprocess.CompletedProcess(  # noqa: E731
+            argv, 1 if argv[3] == "has-session" else 0, "sutando-core\n", "")
+        seat = "sutando-worker-" + SEAT
+        with mock.patch.object(tmux_probe.os, "name", "nt"), \
+                mock.patch.object(spawn_worker, "_server_gone", gone), \
+                mock.patch.object(pool_manage.sup, "run_socket", return_value="sock"):
+            self.assertEqual(spawn_worker.session_state(seat, "sock", others, workspace="ws"), "absent")
+            self.assertFalse(spawn_worker.session_exists(seat, "sock", others, workspace="ws"))
+            self.assertEqual(seen, [("ws", seat)] * 2)
+            stopped = pool_manage.stop_sessions("ws", SEAT, runner=others)
+        self.assertEqual((set(stopped.values()), stopped[seat]), ({"absent"}, "absent"))
+        self.assertEqual(seen[2:], [("ws", seat)], "only the worker's own session has a record")
+
+    def test_a_relative_workspace_is_one_place_for_spawner_and_launcher(self):
+        seen = []
+
+        def stop(workspace):
+            seen.append(workspace)
+            raise OSError("far enough")
+        with mock.patch.object(tmux_probe.os, "name", "nt"), \
+                mock.patch.object(pd, "require_supported_drives", stop):
+            with self.assertRaises(spawn_worker.SpawnRefused):
+                spawn_worker.spawn("some/workspace", REPO, runtime="codex")
+        self.assertEqual(seen, [os.path.abspath("some/workspace")])
 
     def test_an_empty_session_list_is_no_answer(self):
         for text in ("", "\n", " \r\n"):
@@ -126,6 +152,131 @@ class SessionProbeTests(unittest.TestCase):
 
     def test_elsewhere_a_silent_exit_1_stays_unknown_and_nothing_else_is_asked(self):
         self.assertEqual(self.probe("posix", None), ("unknown", ["has-session"]))
+
+
+class ServerRecordTests(unittest.TestCase):
+    """worker_server.py: what is saved about a session's server, and what that proves later."""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="pool server "))
+        self.addCleanup(shutil.rmtree, self.ws, True)
+        self.running = {4: 1000, 70: 5000}
+        answer = mock.patch.object(worker_server.windows_process, "creation_usec", lambda pid: (
+            (None, None) if self.running is None else (True, self.running[pid]) if pid in self.running else (False, None)))
+        answer.start()
+        self.addCleanup(answer.stop)
+
+    def gone(self):
+        return worker_server.gone(self.ws, SEAT)
+
+    def test_only_the_end_of_the_saved_process_proves_it(self):
+        self.assertIsNone(self.gone(), "nothing was saved")
+        worker_server.never_started(self.ws, SEAT)
+        self.assertIs(self.gone(), True)
+        worker_server.starting(self.ws, SEAT)
+        self.assertIsNone(self.gone(), "a server may run")
+        self.assertIs(worker_server.started(self.ws, SEAT, 70), True)
+        for running, gone in (({4: 1000, 70: 5000}, False), ({70: 6000}, True), ({4: 1000}, True), (None, None)):
+            self.running = running
+            self.assertIs(self.gone(), gone, running)
+
+    def test_a_start_whose_server_was_never_saved_is_settled_by_a_restart_of_windows(self):
+        worker_server.starting(self.ws, SEAT)
+        self.assertIs(worker_server.started(self.ws, SEAT, 71), False)
+        for system, gone in (({4: 1000}, None), (None, None), ({4: 0}, None), ({4: 2000}, True)):
+            self.running = system
+            self.assertIs(self.gone(), gone, system)
+        self.running = None
+        worker_server.starting(self.ws, SEAT)
+        self.running = {4: 2000}
+        self.assertIsNone(self.gone(), "no earlier start time to compare with")
+
+    def test_a_record_that_cannot_be_read_proves_nothing(self):
+        worker_server.never_started(self.ws, SEAT)
+        for text in ("", "[]", "{}", '{"state": "started"}', '{"state": "other"}', "\u00e9"):
+            worker_server._path(self.ws, SEAT).write_text(text, encoding="utf-8")
+            self.assertIsNone(self.gone(), text)
+        self.assertIsNone(worker_server.gone(self.ws, "No Such Worker"))
+
+    def test_a_record_a_reader_has_open_is_written_in_the_end(self):
+        real, left = worker_server.wi._write, iter([PermissionError("open"), PermissionError("open"), None])
+
+        def write(path, record):
+            error = next(left, PermissionError("open"))
+            if error:
+                raise error
+            real(path, record)
+        with mock.patch.object(worker_server.wi, "_write", write), mock.patch.object(worker_server.time, "sleep"):
+            worker_server.never_started(self.ws, SEAT)
+            self.assertIs(self.gone(), True)
+            with self.assertRaises(PermissionError):
+                worker_server.starting(self.ws, SEAT)
+
+    def test_the_launchers_command_says_whether_it_was_saved(self):
+        import contextlib
+        import io
+        at = ["--workspace", str(self.ws), "--worker", SEAT]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(worker_server.main([*at, "starting"]), 0)
+            self.assertEqual(worker_server.main([*at, "started", "71"]), 1)
+            self.assertIn("names no running process 71", err.getvalue())
+            self.assertEqual(worker_server.main([*at, "started", "70"]), 0)
+            with mock.patch.object(worker_server, "_save", side_effect=OSError("disk full")):
+                self.assertEqual(worker_server.main([*at, "starting"]), 1)
+            self.assertIn("not saved: disk full", err.getvalue())
+        self.assertIs(self.gone(), False)
+
+    @unittest.skipUnless(WINDOWS, "asks Windows about a real process")
+    def test_windows_names_a_real_process_its_end_and_its_own_start(self):
+        mock.patch.stopall()
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+        try:
+            self.assertTrue(worker_server.windows_process.creation_usec(4)[1], "the system process has no start time")
+            self.assertTrue(worker_server.started(self.ws, SEAT, child.pid))
+            self.assertIs(self.gone(), False)
+        finally:
+            child.kill()
+            child.wait()
+        self.assertIs(self.gone(), True)
+
+
+class LauncherRecordTests(unittest.TestCase):
+    """The launcher's part, with a stand-in multiplexer: saved before and after, and ended when it can't be."""
+
+    def launch(self, *, answers, python_fails=""):
+        tmp = Path(tempfile.mkdtemp(prefix="pool launch "))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        text = (SCRIPTS / "launch-codex-worker-session.sh").read_text(encoding="utf-8")
+        part = text[text.index("server_record() {"):text.index("# >>> codex-app-server-seat\n# This TUI launch")]
+        log = (tmp / "log").as_posix()
+        stubs = f"""set -eu
+log() {{ printf '%s\\n' "$*" >> "{log}"; }}
+sutando_host_windows() {{ return 0; }}
+sutando_native_path() {{ printf '%s' "$1"; }}
+sleep() {{ :; }}
+python() {{ shift; log "record ${{*:5}}"; [ "${{5}}" != "{python_fails}" ]; }}
+tmux() {{ log "$3"; case "$3" in display-message) printf '%s\\r\\n' "$ANSWER" ;; esac; }}
+WORKER_PY=python REPO=/r SOCKET=s SESSION=mine BOOT_PROMPT=b ENV_ARGS=(-e A=1) SUTANDO_PANE_EXEC=(codex) CODEX_ARGS=(-x)
+SUTANDO_WORKSPACE_DIR=w SUTANDO_INSTANCE_ID=i
+"""
+        got = subprocess.run([bash_exe(), "-c", stubs + part], capture_output=True, text=True,
+                             env=hermetic_env(ANSWER=answers))
+        return got.returncode, (tmp / "log").read_text(encoding="utf-8").splitlines(), got.stderr
+
+    def test_the_number_is_saved_around_the_start(self):
+        self.assertEqual(self.launch(answers="70 mine")[:2],
+                         (0, ["record starting", "new-session", "display-message", "record started 70"]))
+
+    def test_a_start_that_cannot_be_recorded_does_not_happen(self):
+        code, log, err = self.launch(answers="70 mine", python_fails="starting")
+        self.assertEqual((code, log), (1, ["record starting"]), err)
+
+    def test_a_server_that_cannot_be_saved_is_ended(self):
+        for answers, fails in (("70 mine", "started"), ("70 another", ""), ("", "")):
+            code, log, err = self.launch(answers=answers, python_fails=fails)
+            self.assertEqual((code, log[:2], log[-1]), (1, ["record starting", "new-session"], "kill-session"), err)
+            self.assertEqual("record started 70" in log, bool(fails))
+            self.assertIn("it was ended again", err)
 
 
 class BeatTests(unittest.TestCase):
@@ -213,7 +364,7 @@ class DeliveryStoreTests(unittest.TestCase):
             raise FileExistsError(17, "exists", dst)
         accepted.write_text("in flight", encoding="utf-8")
         with mock.patch.object(pd, "regular_file_state", lambda *a, **k: "unknown"), \
-                mock.patch.object(pd.os, "rename", refuse), mock.patch.object(pd, "_DIR_FDS", False):
+                mock.patch.object(pd.os, "rename", refuse), mock.patch.object(pd, "_DIR_FDS", False), windows_files():
             with self.assertRaises(pd.NotDelivered):
                 pd.accept(sentinel)
         self.assertEqual(accepted.read_text(encoding="utf-8"), "in flight")

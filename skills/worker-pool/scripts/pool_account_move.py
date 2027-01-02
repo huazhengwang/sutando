@@ -605,7 +605,7 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
            "core_at": clh._launch_record(workspace).get("at"), "core_stopped": _stopped(screen),
            "core_below": (sup.pane_gate.unknown_below(screen, sup.pane_gate.CLAUDE) or "") if screen.strip() else "",
            "core_where": whereabouts(screen, "exists" if screen.strip() else rem.sw.session_state(
-               CORE_SESSION, rem.sw.default_socket(), runner=runner)) if core is not None else ""}
+               CORE_SESSION, rem.sw.default_socket(), runner=runner, server=False)) if core is not None else ""}
     for wid, row in sorted(_workers(workspace).items()):
         if (row.get("runtime") or "claude") != "claude" or row.get("state") == "retired":
             continue
@@ -615,7 +615,7 @@ def look(workspace, to: str, runner=subprocess.run) -> dict:
         entry = {"label": sup.pr.display_label(row, wid)[:LABEL_MAX], "why": "", "detail": "", "stopped": "",
                  "where": CLOSED, "launched_at": clh._launch_record(workspace, session).get("at")}
         launched = clh.running_account(workspace, session)
-        state = rem.sw.session_state(session, socket, runner=runner) if socket else "absent"
+        state = rem.sw.session_state(session, socket, runner=runner, workspace=workspace) if socket else "absent"
         if sup.is_paused(workspace, wid) or state == "absent":
             entry["status"] = NOT_RUNNING
         elif not launched:

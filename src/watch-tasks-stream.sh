@@ -180,7 +180,10 @@ fi
 
 # shellcheck source=../scripts/python-binary.sh
 . "$__REPO_ROOT/scripts/python-binary.sh"
-SUTANDO_PY_BIN="$(require_python "$__REPO_ROOT" "watch tasks")" || exit 1
+# On Windows a set SUTANDO_PY_BIN stays: a handler run from a worker's lane gets the same one (worker_lane.py).
+if ! sutando_host_windows || [ ! -f "${SUTANDO_PY_BIN:-}" ]; then
+  SUTANDO_PY_BIN="$(require_python "$__REPO_ROOT" "watch tasks")" || exit 1
+fi
 
 # The duplicate check below is a scan, so two starters at the same instant could
 # each see the other and both exit (zero announcers) or both run. A per-inbox
@@ -532,7 +535,7 @@ read_handler_config_now() {
   CURRENT_HANDLER="$handler"
   HANDLER_COMMAND=("$handler")
   # Windows need not have the `python3` a handler's first line names.
-  case "$handler" in *.py) ! sutando_host_windows || HANDLER_COMMAND=("$SUTANDO_PY_BIN" "$handler") ;; esac
+  case "$handler" in *.[pP][yY]) ! sutando_host_windows || HANDLER_COMMAND=("$SUTANDO_PY_BIN" "$handler") ;; esac
 }
 reload_current_handler() { read_handler_config_now; }
 # Tasks decided while the config was broken; replayed at most once per event.

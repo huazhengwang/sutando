@@ -44,13 +44,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # helpers live in the core; repo root is parents[3] from this directory
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
+import held_path  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 if fcntl is None:
     from file_lock import FLOCK as fcntl  # noqa: E402
 
 from delivery.task_dispatch import find_ready_result  # noqa: E402
 from task_disposition import ANSWERED, ARCHIVED, MISSING, task_disposition  # noqa: E402
-from pool_record import (RECIPIENT, is_junction, DONE_STAGE, PENDING_STAGE,  # noqa: E402
+from pool_record import (RECIPIENT, DONE_STAGE, PENDING_STAGE,  # noqa: E402
                          RecipientAliasError, RecordState, read_record_state, record_path, require_own_dir,
                          require_recipient, workers_root)
 from worker_delivery import ACCEPTED_SUFFIX, LEGACY_ACCEPTED_SUFFIX, PENDING_SUFFIX  # noqa: E402
@@ -68,8 +69,8 @@ ARCHIVE_MAX_AGE_DAYS = 14
 # One suffix, substituted never appended: an accepted sentinel must not still
 # read as pending, or a reader re-takes its own in-flight work.
 
-# Windows has no descriptor for a directory: there `arbitration` yields the folder's path (refused
-# when it is a link). With a descriptor, `under` is the bare name and `fd_of` the descriptor.
+# Windows has no descriptor for a directory: there `arbitration` yields the folder's real path, held
+# (`held_path`). With a descriptor, `under` is the bare name and `fd_of` the descriptor.
 _DIR_FDS = os.open in os.supports_dir_fd
 
 
@@ -93,18 +94,15 @@ def _rename(src: str, dst: str, replace: bool = True, **dirs) -> None:
         os.replace(src, dst)
 
 
+def _open_dir(path, at=None):
+    """A handle on a folder (`path` below the handle `at`), never through a link."""
+    if not _DIR_FDS:
+        return held_path.folder(under(at, str(path)))
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=fd_of(at))
+
+
 def _close(handle) -> None:
-    if isinstance(handle, int):
-        os.close(handle)
-
-
-def _is_link(path: Path) -> bool:
-    """A symlink, or on Windows a junction: either names another folder. Raises OSError when unreadable."""
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    return stat.S_ISLNK(info.st_mode) or is_junction(info)
+    os.close(handle) if isinstance(handle, int) else handle.close()
 
 # `~`: the bridge encodes a channel instance into the id (task-<inst>~<id>).
 _SENTINEL = re.compile(
@@ -221,6 +219,13 @@ def deliveries_dir(workspace, recipient: str) -> Path:
     return _root(workspace) / "deliveries" / require_recipient(recipient)
 
 
+def require_supported_drives(workspace) -> None:
+    """Windows: raise, naming the drive, when a hand-over could not hold its folders there. Nothing is made."""
+    if not _DIR_FDS:
+        for name in ("deliveries", "state/workers"):
+            held_path.require_supported(_root(workspace) / name)
+
+
 def payload_path(workspace: Path, task_id: str) -> Path:
     return _root(workspace) / "tasks" / f"{task_id}{PENDING_SUFFIX}"
 
@@ -258,7 +263,24 @@ def is_done_flag(path) -> bool:
     return read_record_state(path) is RecordState.PRESENT
 
 
-def _publish_record(dst: Path) -> None:
+@contextlib.contextmanager
+def _record_dir(path: Path):
+    """The folder to reach `path`'s record through: its own, and on Windows held, with the recipient's."""
+    if _DIR_FDS:
+        yield path.parent
+        return
+    with contextlib.closing(_open_dir(path.parent.parent)) as own, \
+            contextlib.closing(_open_dir(path.parent.name, own)) as done:
+        yield Path(done)
+
+
+def _drop_record(path: Path) -> None:
+    with contextlib.suppress(FileNotFoundError), _record_dir(path) as folder:
+        os.unlink(folder / path.name)
+
+
+def _publish_record(dst: Path, instead_of=None) -> None:
+    """Make the record `dst`, then drop the one it replaces, in one and the same folder."""
     # The recipient's folder and its `done/` must be this recipient's OWN: through
     # an alias the record would land under another recipient's name.
     require_own_dir(dst.parent.parent)
@@ -266,13 +288,17 @@ def _publish_record(dst: Path) -> None:
     # Temp file + rename inside the same directory, so a concurrent reader sees
     # the name either absent or complete, never half-written.
     dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.", suffix=".tmp")
-    os.close(fd)
-    try:
-        os.replace(tmp, dst)
-    except OSError:
-        os.unlink(tmp)
-        raise
+    with _record_dir(dst) as folder:
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=f".{dst.name}.", suffix=".tmp")
+        os.close(fd)
+        try:
+            os.replace(tmp, folder / dst.name)
+        except OSError:
+            os.unlink(tmp)
+            raise
+        if instead_of:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(folder / instead_of.name)
 
 
 def mark_done(workspace, recipient: str, task_id: str, *, published: bool) -> Path:
@@ -293,9 +319,7 @@ def mark_done(workspace, recipient: str, task_id: str, *, published: bool) -> Pa
             return done
         _publish_record(pend)
         return pend
-    _publish_record(done)
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(pend)
+    _publish_record(done, instead_of=pend)
     return done
 
 
@@ -309,8 +333,7 @@ def clear_pending(workspace, recipient: str, task_id: str) -> Path:
     if not _SENTINEL.match(task_id + PENDING_SUFFIX):
         raise ValueError(f"not a task id: {task_id!r}")
     pend = pending_flag(workspace, recipient, task_id)
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(pend)
+    _drop_record(pend)
     # The live core owns the payload now; a sentinel left here reads `completed`
     # once it publishes, and `sweep` retires only on a flag.
     if not is_done_flag(done_flag(workspace, recipient, task_id)):
@@ -324,8 +347,7 @@ def clear_pending(workspace, recipient: str, task_id: str) -> Path:
 def _withdraw_locked(workspace, recipient: str, task_id: str, dfd: int) -> None:
     """Drop this recipient's hold on `task_id`: its `.pending` record and its sentinel.
     The caller holds the folder's `arbitration` (`dfd`)."""
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(pending_flag(workspace, recipient, task_id))
+    _drop_record(pending_flag(workspace, recipient, task_id))
     name = find_in(dfd, task_id)
     if name is not None:
         with contextlib.suppress(FileNotFoundError):
@@ -498,8 +520,7 @@ def _migrate_locked(workspace, recipient: str, own_tasks, own_origin) -> dict:
                             raise  # nothing moved: the run fails and a re-run retries
                         out["kept"][task_id] = "own-folder-holds-the-name"
                         continue
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(pending_flag(ws, recipient, task_id))
+                _drop_record(pending_flag(ws, recipient, task_id))
                 afd = _open_archive(dfd)
                 try:
                     for name in sentinel_names(task_id):
@@ -670,23 +691,19 @@ def arbitration(workspace, recipient: str, _between_validation_and_open=None, _a
     if _between_validation_and_open:
         _between_validation_and_open()
     if not _DIR_FDS:
-        # Windows: the same lock, by path. A folder that is a link is refused here, once.
-        if _is_link(d):
-            raise OSError(errno.ELOOP, "recipient directory is a symlink alias", str(d))
-        lfd = os.open(str(d / LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o644)
-        try:
-            if not stat.S_ISREG(os.fstat(lfd).st_mode):
-                raise OSError(errno.EINVAL, "lock entry is not a regular file", LOCK_NAME)
-            fcntl.flock(lfd, fcntl.LOCK_EX)
+        # Windows: the same lock in the held folder, whose real path stays true until both are closed.
+        with contextlib.closing(_open_dir(d)) as held, \
+                contextlib.closing(held_path.lock_file(under(held, LOCK_NAME))) as lock:
+            fcntl.flock(lock.fd, fcntl.LOCK_EX)
             try:
+                held.confirm()
+                lock.confirm()
                 if _after_lock:
                     _after_lock()
-                yield str(d)
+                yield held
             finally:
                 # A byte-range lock there is released explicitly, before the descriptor closes.
-                fcntl.flock(lfd, fcntl.LOCK_UN)
-        finally:
-            os.close(lfd)
+                fcntl.flock(lock.fd, fcntl.LOCK_UN)
         return
     dfd = os.open(str(d), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
     try:
@@ -911,19 +928,7 @@ def _open_archive(dfd: int) -> int:
     """The recipient's `archive/`, created if absent and opened without following a link."""
     with contextlib.suppress(FileExistsError):
         os.mkdir(under(dfd, ARCHIVE_DIR), 0o755, dir_fd=fd_of(dfd))
-    if not _DIR_FDS:
-        return _archive_path(dfd)
-    return os.open(ARCHIVE_DIR, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
-
-
-def _archive_path(folder: str) -> str:
-    """Windows: `archive/` under a recipient folder by path, refused unless it is a real directory."""
-    path = Path(folder) / ARCHIVE_DIR
-    if _is_link(path):
-        raise OSError(errno.ELOOP, "archive directory is a link", str(path))
-    if not stat.S_ISDIR(os.lstat(path).st_mode):
-        raise NotADirectoryError(errno.ENOTDIR, "archive is not a directory", str(path))
-    return str(path)
+    return _open_dir(ARCHIVE_DIR, dfd)
 
 
 def prune_archive(workspace, recipient: str, *, max_age_days: float = ARCHIVE_MAX_AGE_DAYS,
@@ -936,27 +941,17 @@ def prune_archive(workspace, recipient: str, *, max_age_days: float = ARCHIVE_MA
     Returns the names removed.
     """
     cutoff = (time.time() if now is None else now) - max_age_days * 86400
-    if not _DIR_FDS:
-        folder = deliveries_dir(workspace, recipient)
-        if _is_link(folder):
-            raise OSError(errno.ELOOP, "recipient directory is a symlink alias", str(folder))
+    try:
+        dfd = _open_dir(str(deliveries_dir(workspace, recipient)))
+    except FileNotFoundError:
+        return []
+    try:
         try:
-            afd = _archive_path(str(folder))
+            afd = _open_dir(ARCHIVE_DIR, dfd)
         except FileNotFoundError:
             return []
-    else:
-        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            dfd = os.open(str(deliveries_dir(workspace, recipient)), flags)
-        except FileNotFoundError:
-            return []
-        try:
-            try:
-                afd = os.open(ARCHIVE_DIR, flags, dir_fd=dfd)
-            except FileNotFoundError:
-                return []
-        finally:
-            os.close(dfd)
+    finally:
+        _close(dfd)
     removed = []
     try:
         for name in sorted(os.listdir(afd)):

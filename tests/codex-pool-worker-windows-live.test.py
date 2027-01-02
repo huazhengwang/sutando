@@ -240,6 +240,16 @@ class CodexPoolWorkerOnWindows(unittest.TestCase):
         record = self.wait_for("the observer's record for the seat", observed, 60)
         self.assertEqual(record.get("core_incarnation"), incarnation, record)
 
+        # The launcher saved which process serves the session; while that runs, the session is never "gone".
+        def server_gone():
+            return run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import worker_server; "
+                        "print(worker_server.gone(*sys.argv[2:]))", str(self.root / "skills/worker-pool/scripts"),
+                        str(self.workspace), seat]).stdout.strip()
+        saved = json.loads((self.workspace / "state/workers" / seat / "tmux-server.json").read_text(encoding="utf-8"))
+        named = self.tmux("display-message", "-p", "-t", f"={session}", "#{pid}").stdout.strip()
+        self.assertEqual((saved["state"], str(saved["pid"])), ("started", named))
+        self.assertEqual(server_gone(), "False")
+
         # One task, delivered as the pool's router delivers it: a payload in tasks/, then a
         # sentinel in the worker's own folder.
         task_id = "task-1700000000001"
@@ -274,6 +284,7 @@ class CodexPoolWorkerOnWindows(unittest.TestCase):
         # Teardown as the pool retires a seat: the session goes, and its helpers follow it.
         self.assertEqual(self.tmux("kill-session", "-t", f"={session}").returncode, 0)
         self.wait_for("the worker's process to end", lambda: not self.alive(pid), 30)
+        self.wait_for("the session's server to count as gone", lambda: server_gone() == "True", 30)
         self.wait_for("the watcher supervisor to end with its worker",
                       lambda: self.tmux("has-session", "-t", f"={session}-watcher").returncode != 0, 240)
         self.wait_for("the observer to end with its worker",

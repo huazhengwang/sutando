@@ -328,7 +328,7 @@ def recover(workspace, repo, worker_id, *, runner=None, spawn=None) -> dict:
     if runner is not None:
         kw["runner"] = runner
 
-    probe = sw.session_state(wi.tmux_session_name(worker_id), socket,
+    probe = sw.session_state(wi.tmux_session_name(worker_id), socket, workspace=workspace,
                              **({"runner": runner} if runner is not None else {}))
     if probe == "exists":
         return {"worker_id": worker_id, "outcome": ALREADY_RUNNING}
