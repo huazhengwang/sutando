@@ -18,7 +18,6 @@ One GitHub call per (repo#N, head), cached in --cache-dir; a failed call is not 
 from __future__ import annotations
 
 import argparse
-import fcntl
 import importlib.util
 import json
 import os
@@ -28,9 +27,16 @@ import sys
 from pathlib import Path
 from typing import Callable, Optional
 
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
+
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parents[2] / "src"))
 from correlation_log import is_task_id  # noqa: E402
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 GH_TIMEOUT_S = 10
 CACHE_MAX = 500

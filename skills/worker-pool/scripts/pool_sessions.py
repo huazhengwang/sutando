@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import json
 import sys
 from pathlib import Path
@@ -25,6 +28,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 import pool_roster  # noqa: E402
 import spawn_worker  # noqa: E402
 

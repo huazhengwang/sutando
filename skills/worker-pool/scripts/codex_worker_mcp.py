@@ -30,6 +30,8 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11: the launcher ma
 SERVER_KEY = "s-space"
 # connections.SESSION_WORKER_ENV and connections.MCP_WORKER_CREDENTIAL_ENV; a test pins them equal.
 PASSTHROUGH = ("SUTANDO_WORKER_ID", "AG2_MCP_WORKER_CREDENTIAL")
+# Both configs are UTF-8; Windows would read them in the ANSI code page unless told.
+_READ = {"encoding": "utf-8"} if sys.platform == "win32" else {}
 
 
 def _stdio(entry) -> bool:
@@ -40,7 +42,7 @@ def _stdio(entry) -> bool:
 def registration(codex_home, claude_config_dir=None):
     """The desktop's `s-space` stdio entry, as a Codex table, or None when no config registers one."""
     try:
-        cfg = tomllib.loads((Path(codex_home) / "config.toml").read_text())
+        cfg = tomllib.loads((Path(codex_home) / "config.toml").read_text(**_READ))
         entry = (cfg.get("mcp_servers") or {}).get(SERVER_KEY)
         if _stdio(entry):
             return dict(entry)
@@ -49,7 +51,7 @@ def registration(codex_home, claude_config_dir=None):
     if not claude_config_dir:
         return None
     try:
-        cfg = json.loads((Path(claude_config_dir) / ".claude.json").read_text())
+        cfg = json.loads((Path(claude_config_dir) / ".claude.json").read_text(**_READ))
         entry = (cfg.get("mcpServers") or {}).get(SERVER_KEY)
     except (OSError, ValueError, AttributeError):
         return None
@@ -93,7 +95,7 @@ def overrides(entry) -> list:
 def home_registers(codex_home) -> bool:
     """Whether the Codex home's own config names an `s-space` server in any form (stdio, url, ...)."""
     try:
-        cfg = tomllib.loads((Path(codex_home) / "config.toml").read_text())
+        cfg = tomllib.loads((Path(codex_home) / "config.toml").read_text(**_READ))
     except (OSError, ValueError):
         return False
     return isinstance(cfg.get("mcp_servers"), dict) and SERVER_KEY in cfg["mcp_servers"]
@@ -113,6 +115,9 @@ def main(argv=None) -> int:
     p.add_argument("--codex-home", required=True)
     p.add_argument("--claude-config-dir", default="")
     a = p.parse_args(argv)
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        # Windows would print CRLF in the ANSI code page; the launcher's shell reads UTF-8 lines.
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     for arg in seat_overrides(a.codex_home, a.claude_config_dir or None):
         print(arg)
     return 0

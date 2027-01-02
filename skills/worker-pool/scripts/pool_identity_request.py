@@ -28,6 +28,7 @@ _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parents[2]
 sys.path[:0] = [p for p in (str(_HERE), str(_REPO / "src")) if p not in sys.path]
 
+import launch_hooks  # noqa: E402
 import skill_config  # noqa: E402
 
 MANIFEST = _HERE.parent / "manifest.json"
@@ -104,7 +105,7 @@ def _why_from_log(log: Path) -> str:
 def _spawn(argv: list, log: Path):
     with open(log, "ab") as out:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                start_new_session=True, cwd=str(_REPO))
+                                cwd=str(_REPO), **launch_hooks.background())
 
 
 def request(workspace: Path, worker_id: str, worker_label: str = "", *, repo: Optional[Path] = None,

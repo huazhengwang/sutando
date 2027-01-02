@@ -71,9 +71,13 @@ def touch(path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
     try:
-        os.utime(fd, None)
+        if os.utime in os.supports_fd:
+            os.utime(fd, None)
     finally:
         os.close(fd)
+    if os.utime not in os.supports_fd:
+        # Windows sets times by name only, and only once no descriptor of ours holds the file.
+        os.utime(path, None)
 
 
 def classify(path, now: float, *, stale_s: float = STALE_AFTER_S) -> str:
@@ -97,6 +101,23 @@ def classify(path, now: float, *, stale_s: float = STALE_AFTER_S) -> str:
 PARENT_POLL_S = 1.0
 
 
+def _windows_started(pid: int) -> tuple:
+    """(running, start time) of a Windows process; (None, None) when the system does not say, which
+    is never "gone". os.kill(pid, 0) is no probe there: signal 0 is CTRL_C_EVENT."""
+    src = str(Path(__file__).resolve().parents[3] / "src")
+    if src not in sys.path:
+        sys.path.insert(0, src)
+    import outbox
+    found = outbox.process_identity(pid)
+    alive = {outbox.OwnerState.ALIVE: True, outbox.OwnerState.DEAD: False}.get(found.state)
+    return alive, found.start_usec
+
+
+def _native_probe(kill) -> bool:
+    """True where liveness is read from the process itself: Windows, with the default `kill`."""
+    return os.name == "nt" and kill is os.kill
+
+
 def parent_gone(parent_pid: int, *, getppid=os.getppid, kill=os.kill) -> bool:
     """Has the process this beat speaks for died?
 
@@ -105,6 +126,9 @@ def parent_gone(parent_pid: int, *, getppid=os.getppid, kill=os.kill) -> bool:
     """
     if getppid() != parent_pid:
         return True
+    if _native_probe(kill):
+        # No reparenting there: getppid keeps naming a parent that has exited.
+        return _windows_started(parent_pid)[0] is False
     try:
         kill(parent_pid, 0)
     except ProcessLookupError:
@@ -122,6 +146,8 @@ def process_start_time(pid: int, *, run=None) -> str:
     time. `""` (pid gone, or `ps` itself unusable) is never treated as a
     match by the caller — see `target_gone`.
     """
+    if run is None and os.name == "nt":
+        return str(_windows_started(pid)[1] or "")
     run = run or subprocess.run
     try:
         r = run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True)
@@ -143,6 +169,11 @@ def target_gone(pid: int, start_time: str, *, kill=os.kill,
     `start_time` empty (never recorded) skips the reuse check, matching the
     very first call before any start time has been captured.
     """
+    if _native_probe(kill):
+        if _windows_started(pid)[0] is False:
+            return True
+        current = lstart(pid)
+        return bool(start_time and current and current != start_time)
     try:
         kill(pid, 0)
     except ProcessLookupError:

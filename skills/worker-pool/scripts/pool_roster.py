@@ -18,7 +18,10 @@ before any task exists.
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import json
 import os
 import re
@@ -29,6 +32,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # helpers live in the core; repo root is parents[3] from this directory
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 from workspace_default import resolve_workspace  # noqa: E402
 from util_paths import task_event_handler_config_path  # noqa: E402

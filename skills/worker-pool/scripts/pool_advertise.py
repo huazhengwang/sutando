@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import json
 import tempfile
 import os
@@ -34,6 +37,8 @@ _SCRIPTS = Path(__file__).resolve().parent
 for _p in (str(_SCRIPTS), str(_SCRIPTS.parents[2] / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 import connections  # noqa: E402
 import pool_roster as pr  # noqa: E402

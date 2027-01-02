@@ -124,6 +124,9 @@ class Registration(unittest.TestCase):
         self.assertEqual(M.overrides(M.registration(self.codex, None)), [])
 
 
+@unittest.skipIf(sys.platform == "win32",
+                 "the fixture fakes tmux, codex and uname as POSIX shell scripts on a ':'-separated PATH and "
+                 "runs a bare `bash`; on Windows the launcher needs a real multiplexer and a native codex")
 class Launcher(unittest.TestCase):
     """The real launcher in a fake repo: tmux records its argv, the resolver compose is a stub."""
 

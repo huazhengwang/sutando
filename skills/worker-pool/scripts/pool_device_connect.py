@@ -35,6 +35,8 @@ sys.path[:0] = [p for p in (str(_HERE), str(_REPO / "src")) if p not in sys.path
 import agent_card as ac
 import issued_cards
 import connections
+import launch_hooks
+import outbox
 import pool_provision as pp
 import pool_roster as pr
 
@@ -459,6 +461,8 @@ def withdraw(workspace: Optional[Path], worker: str, *, deliver: Optional[Callab
 
 
 def _alive(pid: int) -> bool:
+    if os.name == "nt":
+        return outbox.pid_alive(pid) is not False  # signal 0 is CTRL_C_EVENT there
     try:
         os.kill(pid, 0)
     except PermissionError:
@@ -532,7 +536,7 @@ def resend(worker: str, *, workspace: Optional[Path] = None, spawn=None, clock=t
         else:
             with open(logs / "worker-approval-resend.log", "ab") as log:
                 pid = getattr(subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                               start_new_session=True), "pid", None)
+                                               **launch_hooks.background()), "pid", None)
     except OSError as e:
         still_claimed(lambda current: rec)
         return {"status": "failed", "why": f"the new approval flow did not start ({type(e).__name__})"}

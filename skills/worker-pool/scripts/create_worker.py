@@ -41,6 +41,7 @@ import pool_roster as pr  # noqa: E402
 
 import spawn_worker as sw  # noqa: E402
 
+from host_bash import bash_exe  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 from util_paths import task_event_handler_config_path  # noqa: E402
 
@@ -111,14 +112,17 @@ def preflight(workspace, repo, room: str) -> None:
             "worker (no --room) does not need one.")
         try:
             lookup = subprocess.run(
-                ["bash", "-c", 'source "$1" && task_event_handler "$2"',
-                 "create-worker", str(_REPO / "src/agent/task-event-handler-lookup.sh"),
-                 str(config)],
-                capture_output=True, timeout=10)
+                [bash_exe(), "-c", 'source "$1" && task_event_handler "$2"',
+                 "create-worker", (_REPO / "src/agent/task-event-handler-lookup.sh").as_posix(),
+                 Path(config).as_posix()],
+                capture_output=True, timeout=10,
+                env={**os.environ, "SUTANDO_PY_BIN": os.environ.get("SUTANDO_PY_BIN") or sys.executable})
         except (OSError, subprocess.TimeoutExpired) as e:
             raise Refused(f"{diagnostic} (handler lookup failed: {e})") from e
         # Text-mode capture would normalize carriage returns within filenames.
         handler = os.fsdecode(lookup.stdout.removesuffix(b"\n"))
+        if os.name == "nt":
+            handler = handler.removesuffix("\r")
         # A REGULAR file: `X_OK` alone is satisfied by a searchable directory,
         # which the watcher cannot execute, so the binding would still be unrouted.
         if (lookup.returncode != 0 or not handler or not os.path.isfile(handler)

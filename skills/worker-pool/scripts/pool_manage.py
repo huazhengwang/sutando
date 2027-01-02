@@ -54,7 +54,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import json
 import os
 import subprocess
@@ -66,7 +69,10 @@ _REPO = _HERE.parents[2]
 for _p in (str(_HERE), str(_REPO / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
+import launch_hooks  # noqa: E402
 import pool_remedy as rem  # noqa: E402
 
 from workspace_default import resolve_workspace  # noqa: E402
@@ -744,7 +750,8 @@ def dispatch_retry(workspace, repo, target, *, popen=subprocess.Popen, parked_on
     # The key is this restart's own: a gate claim left in the environment belongs to another one and would end it.
     env = {"env": {**{k: v for k, v in os.environ.items() if k != _GATE_ENV}, _DETACHED_KEY_ENV: key}} if key else {}
     with open(log, "ab") as out:
-        popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True, close_fds=True, **env)
+        popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, close_fds=True,
+              **launch_hooks.background(), **env)
     return {**base, "result": "dispatched", "log": str(log)}
 
 

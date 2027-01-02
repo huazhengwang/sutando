@@ -530,6 +530,9 @@ read_handler_config_now() {
   fi
   HANDLER_STATE="$state"
   CURRENT_HANDLER="$handler"
+  HANDLER_COMMAND=("$handler")
+  # Windows need not have the `python3` a handler's first line names.
+  case "$handler" in *.py) ! sutando_host_windows || HANDLER_COMMAND=("$SUTANDO_PY_BIN" "$handler") ;; esac
 }
 reload_current_handler() { read_handler_config_now; }
 # Tasks decided while the config was broken; replayed at most once per event.
@@ -858,7 +861,7 @@ run_handler_now() {
     # ~250x the measured normal ~35-40ms cost) bounds it regardless.
     timeout_flag="$(mktemp -u "${TMPDIR:-/tmp}/sutando-handler-timeout.XXXXXX")"
     run_bounded "$SUTANDO_HANDLER_RUN_TIMEOUT" "$timeout_flag" -- \
-      "$CURRENT_HANDLER" \
+      "${HANDLER_COMMAND[@]}" \
       --runtime "${SUTANDO_CORE_RUNTIME:-}" \
       --workspace "$WORKSPACE_DIR" \
       --task-file "$task_path" \
@@ -1122,7 +1125,7 @@ dispatch_task() {
     return
   fi
   prepare_handler_state
-  "$CURRENT_HANDLER" \
+  "${HANDLER_COMMAND[@]}" \
     --runtime "${SUTANDO_CORE_RUNTIME:-}" \
     --workspace "$WORKSPACE_DIR" \
     --task-file "$task_path" \

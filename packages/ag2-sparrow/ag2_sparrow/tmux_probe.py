@@ -106,7 +106,8 @@ def confirm_absent(returncode: Optional[int], stderr, session: str, list_session
     if listed.returncode != 0:
         return classify(listed.returncode, getattr(listed, "stderr", None))
     names = _text(getattr(listed, "stdout", None)).splitlines()
-    return None if session.lstrip("=") in names else False
+    # A server always has a session: an empty list is no answer.
+    return False if any(n.strip() for n in names) and session.lstrip("=") not in names else None
 
 
 def has_session(socket: str, session: str, timeout: float = 10,

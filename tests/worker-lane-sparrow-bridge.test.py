@@ -153,9 +153,11 @@ class Install(Base):
         self.assertIs(ns["PROACTIVE_CLAIM_GATE"], ns["PROACTIVE_OWN_FILE"])
         self.assertTrue(callable(ns["TASK_PRE_PUBLISH"]))
         self.assertIn(f"b1 runs as worker {W}'s own agent", logged[0])
-        self.assertEqual(worker_lane.route_argv(self.ws, self.ws / "results"),
-                         [str(handler), "--workspace", str(self.ws), "--results-dir", str(self.ws / "results"),
-                          "--from-lane"])
+        argv = worker_lane.route_argv(self.ws, self.ws / "results")
+        if sys.platform == "win32":  # a shell handler is run by the Git for Windows shell there
+            self.assertTrue(argv.pop(0).lower().endswith("bash.exe"))
+        self.assertEqual(argv, [str(handler), "--workspace", str(self.ws), "--results-dir", str(self.ws / "results"),
+                                "--from-lane"])
 
     def test_without_a_handler_there_is_no_router(self):
         ns, logged = {}, []

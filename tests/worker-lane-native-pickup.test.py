@@ -99,6 +99,8 @@ class TheLaneRouter(Base):
         self.assertIsNotNone(self.rgb.TASK_PRE_PUBLISH)
         self.assertEqual(self.rgb.ON_TASK_CMD, "", "no wake command is borrowed for routing")
         argv = self.rgb._lane_route_argv()
+        if sys.platform == "win32":  # the handler is run by the interpreter there
+            self.assertEqual(argv.pop(0), sys.executable)
         self.assertEqual(Path(argv[0]).name, "pool_route_handler.py")
         self.assertEqual(argv[1:], ["--workspace", str(self.ws), "--results-dir", str(self.ws / "results"),
                                     "--from-lane"])

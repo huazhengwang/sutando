@@ -118,6 +118,9 @@ class Forward(Base):
         out, why = self.migrate(handler="/h", run=run)
         self.assertEqual((why, out["deliveries"], out["state"]), ("", {"moved": ["t"], "owed": []}, "own"))
         # Once before the switch, once after the lane is relaunched for what the old lane left.
+        if sys.platform == "win32":  # a shell handler is run by the Git for Windows shell there
+            for argv in seen:
+                self.assertTrue(argv.pop(0).lower().endswith("bash.exe"))
         self.assertEqual(seen, [["/h", "--workspace", str(self.ws), "--migrate-dirs", "--worker", W]] * 2)
         C.set_worker_dirs(W, False, workspace=self.ws)
         out, why = self.migrate(handler="/h", run=lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "plain", ""))

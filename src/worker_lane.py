@@ -66,19 +66,33 @@ class RecordUnreadable(Exception):
 def handler_lookup(workspace) -> "tuple[str, str]":
     """(the core's declared task-event handler, ''); ('', '') when provably none is declared (no pin, no
     config file); ('', why) when the lookup failed or a declared one is unusable."""
-    from util_paths import task_event_handler_config_path
+    from util_paths import bash_exe, task_event_handler_config_path
     cfg = task_event_handler_config_path(Path(workspace) / "state")
+    windows = os.name == "nt"
+    # Windows: the lookup's interpreter is named (no python3 there), and bare `bash` may be WSL.
+    env = {**os.environ, "SUTANDO_PY_BIN": os.environ.get("SUTANDO_PY_BIN") or sys.executable} if windows else None
     try:
-        out = subprocess.run(["bash", "-c", 'source "$1" && task_event_handler "$2"', "lane-route",
-                              str(HANDLER_LOOKUP), str(cfg)], capture_output=True, timeout=10)
+        out = subprocess.run([bash_exe(), "-c", 'source "$1" && task_event_handler "$2"', "lane-route",
+                              str(HANDLER_LOOKUP), str(cfg)], capture_output=True, timeout=10, env=env)
     except (OSError, subprocess.TimeoutExpired) as e:
         return "", f"the task-event handler lookup failed ({e!r})"
     handler = os.fsdecode(out.stdout.removesuffix(b"\n"))
+    if windows:
+        handler = handler.rstrip("\r")
     if out.returncode == 0 and handler:
         return handler, ""
     if os.environ.get("SUTANDO_TASK_EVENT_HANDLER") or cfg.exists():
         return "", f"a task-event handler is declared but unusable (lookup exit {out.returncode})"
     return "", ""
+
+
+def handler_runner(handler: str) -> "list[str]":
+    """What goes in front of a declared handler to run it: nothing where its `#!` line is honoured; on
+    Windows the interpreter for a `.py` and the Git for Windows shell for any other."""
+    if os.name != "nt":
+        return []
+    from util_paths import bash_exe
+    return [sys.executable] if handler.lower().endswith(".py") else [bash_exe()]
 
 
 def declared_handler(workspace) -> str:
@@ -92,7 +106,8 @@ def route_argv(workspace, results_dir) -> "list[str]":
     handler = declared_handler(workspace)
     if not handler:
         return []
-    return [handler, "--workspace", str(workspace), "--results-dir", str(results_dir), "--from-lane"]
+    return [*handler_runner(handler), handler, "--workspace", str(workspace), "--results-dir", str(results_dir),
+            "--from-lane"]
 
 
 def router(worker: str, argv: "list[str]", log):
@@ -886,7 +901,7 @@ def _drain_deliveries(worker: str, ws: Path, handler: str, run, out: dict, key: 
             return f"{e}; {after}"
         return f"{len(owed)} task(s) delivered to {worker} but no task-event handler can move them; {after}" if owed else ""
     try:
-        done = run([handler, "--workspace", str(ws), "--migrate-dirs", "--worker", worker],
+        done = run([*handler_runner(handler), handler, "--workspace", str(ws), "--migrate-dirs", "--worker", worker],
                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MIGRATE_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"the declared handler did not run ({e!r}); {after}"

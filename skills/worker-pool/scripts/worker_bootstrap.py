@@ -33,6 +33,7 @@ if str(REPO / "src") not in sys.path:
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import outbox  # noqa: E402
 import watcher_identity as wid  # noqa: E402
 
 WATCHER_SCRIPT = wid.WATCHER_SCRIPT_NAME
@@ -88,6 +89,8 @@ def _same_path(a: str, b: str) -> bool:
 
 
 def _pid_alive(pid: int) -> bool:
+    if os.name == "nt":
+        return outbox.pid_alive(pid) is not False  # signal 0 is CTRL_C_EVENT there
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

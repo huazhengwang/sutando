@@ -23,7 +23,10 @@ is recorded at start or it is lost.
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import itertools
 import json
 import os
@@ -36,6 +39,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # helpers live in the core; repo root is parents[3] from this directory
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 from workspace_default import resolve_workspace  # noqa: E402
 

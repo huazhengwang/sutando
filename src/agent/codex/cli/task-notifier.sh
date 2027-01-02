@@ -519,6 +519,7 @@ deliver_windows_prompt() {
   BELOW_WAS="$(printf '%s\n' "${shot#*$'\n'}" | codex_below_mark)" || return 1
   [ -n "$BELOW_WAS" ] || return 1
   ! stop_asked || return 1
+  log_notifier "submitting ${filename:-recovery}: typing prompt"
   key_when "" dialog "" -l -- "$prompt" || rc=$?
   if [ "$rc" != 0 ]; then
     log_notifier "typing $filename failed (rc $rc): $WHY"

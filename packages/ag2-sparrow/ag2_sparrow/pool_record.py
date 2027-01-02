@@ -57,12 +57,24 @@ class RecipientAliasError(OSError):
     the writer nor the reader may treat it as this recipient's own."""
 
 
+def is_junction(info) -> bool:
+    """Whether an lstat result is a Windows directory junction; False on other systems."""
+    return getattr(info, "st_reparse_tag", 0) == 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _aliases(path: Path) -> bool:
+    try:
+        return path.is_symlink() or is_junction(os.lstat(path))
+    except FileNotFoundError:
+        return False
+
+
 def require_own_dir(path) -> Path:
     """`path` may be absent or a real directory; a symlink at it is refused.
     Shared by the writer (before publishing under a recipient) and the reader
     (while enumerating recipients), so both refuse the same state."""
     p = Path(path)
-    if p.is_symlink():
+    if _aliases(p):
         raise RecipientAliasError(errno.ELOOP, "recipient directory is a symlink alias", str(p))
     return p
 
@@ -94,6 +106,10 @@ def record_state(path) -> RecordState:
     classifies as MALFORMED instead of stalling the caller. An unreadable one
     raises rather than reading as absent, so a caller can abstain instead of
     naming someone else."""
+    if not hasattr(os, "O_NOFOLLOW"):
+        # Windows cannot open a directory nor refuse a link at open: the entry itself is read first.
+        if not stat.S_ISREG(os.lstat(str(path)).st_mode):
+            return RecordState.MALFORMED
     fd = os.open(str(path), _PROBE_FLAGS)
     try:
         regular = stat.S_ISREG(os.fstat(fd).st_mode)
@@ -128,7 +144,7 @@ def iter_recipients(root) -> list[str]:
             try:
                 # An alias is malformed state, not a stray: the writer follows
                 # it, so a record under the target could be published under this name.
-                if entry.is_symlink():
+                if entry.is_symlink() or (os.name == "nt" and is_junction(entry.stat(follow_symlinks=False))):
                     raise RecipientAliasError(errno.ELOOP, "recipient directory is a symlink alias",
                                               entry.path)
                 if not entry.is_dir(follow_symlinks=False):

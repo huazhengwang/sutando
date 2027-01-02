@@ -20,10 +20,20 @@
 #    untagged one, typically); a supervisor's standby would only yield to it.
 set -u
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
+# Process and path helpers for a Git Bash host; a fixture without them keeps the POSIX commands.
+if [ -r "$REPO/src/agent/host-proc.sh" ]; then
+  # shellcheck source=../../../src/agent/host-proc.sh
+  . "$REPO/src/agent/host-proc.sh"
+else
+  sutando_host_windows() { return 1; }
+  sutando_open_lasting_session() { shift 2; "$@"; }
+fi
 : "${SUTANDO_INSTANCE_ID:?worker-watcher-supervisor: SUTANDO_INSTANCE_ID is required}"
 : "${SUTANDO_TASKS_DIR:?worker-watcher-supervisor: SUTANDO_TASKS_DIR is required}"
 : "${SUTANDO_TMUX_SESSION:?worker-watcher-supervisor: SUTANDO_TMUX_SESSION is required}"
 SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"
+# The Windows multiplexer keys its server on the path text: the spelling the launcher used.
+if sutando_host_windows; then SOCK="$(sutando_native_path "$SOCK")"; export PSMUX_NO_WARM=1; fi
 WORKER_SESSION="$SUTANDO_TMUX_SESSION"
 # >>> codex-app-server-seat
 # A Codex app-server seat (its declaration exists and its session says so) takes its own
@@ -45,6 +55,10 @@ case "${SUTANDO_WORKER_RUNTIME:-claude}" in
 esac
 BEAT="$REPO/skills/worker-pool/scripts/pool_beat.py"
 PY="${SUTANDO_PY:-python3}"
+SUPERVISOR_CMD=(bash "$SUPERVISOR")
+# Windows: an argv after `--` runs unparsed, and bash goes by path there, not by a PATH search
+# (a bare name can be the WSL launcher).
+if sutando_host_windows; then SUPERVISOR_CMD=(-- "$(sutando_bash_exe)" "$SUPERVISOR"); fi
 
 # The tmux server's env is what a new session inherits, never this shell's, so
 # every value the supervisor, notifier and standby watcher read is set with -e.
@@ -88,7 +102,7 @@ ENV_ARGS+=(-e "SUTANDO_STANDBY_MODE=$STANDBY_MODE")
 ALERT_KNOBS="${SUTANDO_NOTIFIER_ALERT_GRACE:-}/${SUTANDO_NOTIFIER_ALERT_REPEAT:-}"
 ENV_ARGS+=(-e "SUTANDO_NOTIFIER_ALERT_GRACE=${SUTANDO_NOTIFIER_ALERT_GRACE:-}" \
   -e "SUTANDO_NOTIFIER_ALERT_REPEAT=${SUTANDO_NOTIFIER_ALERT_REPEAT:-}" -e "SUTANDO_STANDBY_ALERT_KNOBS=$ALERT_KNOBS")
-CMD=(tmux -S "$SOCK" new-session -d -s "$SUP_SESSION" "${ENV_ARGS[@]}" bash "$SUPERVISOR")
+CMD=(tmux -S "$SOCK" new-session -d -s "$SUP_SESSION" "${ENV_ARGS[@]}" "${SUPERVISOR_CMD[@]}")
 
 if [ "${1:-}" = "--print-command" ]; then
   printf '%s\n' "${CMD[@]}"
@@ -115,9 +129,17 @@ if ! tmux -S "$SOCK" has-session -t "=$WORKER_SESSION" 2>/dev/null; then
 fi
 # The supervisor's own standby would yield at once to a standby-kind holder it
 # does not own, on a restart loop; leave such an inbox alone until it is replaced.
-if [ "$("$PY" "$REPO/src/watcher_identity.py" standby-present --inbox "$SUTANDO_TASKS_DIR" 2>/dev/null)" = "yes" ]; then
+# A native interpreter on Windows ends its line with a carriage return.
+if sutando_host_windows; then
+  standby_present="$("$PY" "$REPO/src/watcher_identity.py" standby-present --inbox "$SUTANDO_TASKS_DIR" 2>/dev/null | tr -d '\r')"
+else
+  standby_present="$("$PY" "$REPO/src/watcher_identity.py" standby-present --inbox "$SUTANDO_TASKS_DIR" 2>/dev/null)"
+fi
+if [ "$standby_present" = "yes" ]; then
   echo "worker-watcher-supervisor: $SUTANDO_TASKS_DIR is already served by a standby-kind watcher not started by a supervisor; not starting one until it is replaced (watch-tasks-stream.sh --force-restart on the owner's word)" >&2
   exit 4
 fi
-"${CMD[@]}" || { echo "worker-watcher-supervisor: tmux could not start $SUP_SESSION" >&2; exit 1; }
+sutando_open_lasting_session "$SOCK" "$SUP_SESSION" "${CMD[@]}" \
+  || { echo "worker-watcher-supervisor: tmux could not start $SUP_SESSION" >&2; exit 1; }
+if sutando_host_windows && ! tmux -S "$SOCK" has-session -t "=$SUP_SESSION" 2>/dev/null; then exit 1; fi
 echo "worker-watcher-supervisor: started $SUP_SESSION for $SUTANDO_TASKS_DIR"

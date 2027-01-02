@@ -21,7 +21,10 @@ joined the room is bound again and the worker's agent leaves. `hand_room` return
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import hashlib
 import json
 import os
@@ -31,6 +34,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import connections
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 import pool_provision as pp
 import pool_roster as pr
 

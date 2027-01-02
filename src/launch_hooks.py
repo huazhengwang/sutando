@@ -34,6 +34,7 @@ SUFFIXES = (".py", ".sh")  # the schema's and the linter's contract, enforced he
 WINDOWS = os.name == "nt"
 DETACHED_PROCESS = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
 CREATE_NEW_PROCESS_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 DISCOVERY_SECONDS = 10.0  # the most a launch can wait here, whatever a skill root does
 
 
@@ -66,6 +67,14 @@ def start(hooks: Iterable[Tuple[str, Path]], log_dir: Path, python: str,
 def _detached() -> dict:
     if WINDOWS:
         return {"creationflags": DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def background() -> dict:
+    """What Popen needs for a program that outlives its starter's terminal and runs console programs
+    itself: on Windows a hidden console of its own, since without one each of those opens a window."""
+    if WINDOWS:
+        return {"creationflags": CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP}
     return {"start_new_session": True}
 
 

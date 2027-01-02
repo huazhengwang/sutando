@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import json
 import os
 import shutil
@@ -33,11 +36,22 @@ for _p in (str(_SCRIPTS), str(_REPO / "src")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
+import launch_hooks  # noqa: E402
 import pool_delivery as pd  # noqa: E402
+from tmux_probe import default_socket as _core_default_socket  # noqa: E402
 import pool_remedy_timer as prt  # noqa: E402
 import pool_roster as pr  # noqa: E402
 
 import tmux_probe  # noqa: E402
+import windows_process  # noqa: E402
+
+if sys.platform == "win32":  # a bare `bash` there can be the WSL launcher (src/host_bash.py)
+    from host_bash import bash_exe  # noqa: E402
+else:
+    def bash_exe() -> str:
+        return "bash"
 from terminal_session import TerminalSession, shell_line  # noqa: E402
 
 import worker_identity as wi  # noqa: E402
@@ -99,7 +113,9 @@ def inherited_env(drop=()) -> dict:
             if k not in _CORE_ONLY_ENV and k not in drop}
 
 
-DEFAULT_SOCKET = "/tmp/sutando-tmux.sock"
+# "/tmp/sutando-tmux.sock" on macOS and Linux; on Windows the same file as the shell side
+# spells it (src/tmux_probe.py), since a native program there has no /tmp.
+DEFAULT_SOCKET = _core_default_socket()
 
 
 def attach_argv(socket, session_name) -> list[str]:
@@ -116,6 +132,20 @@ def default_socket() -> str:
     """Read at CALL time. A module-level default binds at import, so a caller
     that sets the env afterwards would silently target the wrong tmux server."""
     return os.environ.get("SUTANDO_TMUX_SOCKET") or DEFAULT_SOCKET
+
+
+def spelled_socket(socket=None) -> str:
+    """`socket`, else the default, spelled as the launcher spells it: the Windows multiplexer
+    keys its server on the path text, and Git Bash turns /tmp and /c into Windows folders."""
+    path = shell_path(socket or default_socket())
+    if os.name != "nt":
+        return path
+    if path.startswith("/tmp/"):
+        return _core_default_socket().rpartition("/")[0] + path[len("/tmp"):]
+    drive = path[1:2] if path[:1] == "/" and path[2:3] == "/" else ""
+    return f"{drive.upper()}:{path[2:]}" if drive.isalpha() else path
+
+
 WATCHER = "src/watch-tasks-stream.sh"
 # The worker's own launcher (this skill's, not core's): one argv, one set of
 # hooks, for every worker in the pool.
@@ -145,6 +175,30 @@ class SpawnRetained(SpawnRefused):
 
 def _run(argv, **kw):
     return subprocess.run(argv, **{"capture_output": True, "text": True, **kw})
+
+
+def host_name() -> str:
+    """This machine's node name. Windows has no os.uname."""
+    if hasattr(os, "uname"):
+        return os.uname().nodename
+    import platform
+    return platform.node()
+
+
+def shell_path(path) -> str:
+    """A path as a Git Bash script can take it apart: forward slashes on Windows, where `$0`
+    spelled with backslashes has no directory part. The same text as str() elsewhere."""
+    return str(path).replace("\\", "/") if os.name == "nt" else str(path)
+
+
+# The values of a worker's plan that its launcher, watcher and notifier read as paths.
+_SHELL_PATH_ENV = ("SUTANDO_TASKS_DIR", "SUTANDO_WORKSPACE_DIR", "SUTANDO_RESULTS_DIR",
+                   "SUTANDO_CLAUDE_WORKING_DIR", "SUTANDO_CODEX_WORKING_DIR", "SUTANDO_WORKER_BOOTSTRAP",
+                   "SUTANDO_INBOX_RESOLVER", "SUTANDO_POOL_DELIVERY_SCRIPT")
+
+
+def _shell_env(env: dict) -> dict:
+    return {k: shell_path(v) if k in _SHELL_PATH_ENV else v for k, v in env.items()}
 
 
 def per_instance_sentinel_supported(repo, runner=_run) -> bool:
@@ -178,6 +232,26 @@ def per_instance_sentinel_supported(repo, runner=_run) -> bool:
     return len(seen) == 2
 
 
+SERVER_END_S = 6.0  # how long an ended session's server may take to go
+
+
+def _server_gone(name: str) -> bool:
+    """Whether Windows runs no server of this session. Its multiplexer starts one process per session,
+    `... server -s <name> ...`, and leaves a session whose server is too busy to answer out of its list."""
+    until = time.monotonic() + SERVER_END_S
+    while True:
+        rows = windows_process.processes()
+        if rows is None:
+            return False
+        lines = (windows_process.command_line(pid) for pid, _, _ in rows)
+        if not any((windows_process.split_command_line(line) or [])[1:4] == ["server", "-s", name]
+                   for line in lines if line and name in line):
+            return True
+        if time.monotonic() >= until:
+            return False
+        time.sleep(0.2)
+
+
 def session_probe(name: str, socket=None, runner=_run) -> tuple:
     """("exists" | "absent" | "unknown", detail). `=name` is exact: without it
     tmux prefix-matches and a short id resolves to a different worker.
@@ -186,7 +260,7 @@ def session_probe(name: str, socket=None, runner=_run) -> tuple:
     tmux exits 1 for a refused client too, and reading that as absent is what
     lets a rollback delete a worker that may be running.
     """
-    socket = socket or default_socket()
+    socket = spelled_socket(socket)
     try:
         # Captured whatever the runner: absence is read from stderr, so a bare runner reads "unknown".
         r = runner(["tmux", "-S", socket, "has-session", "-t", f"={name}"],
@@ -197,9 +271,15 @@ def session_probe(name: str, socket=None, runner=_run) -> tuple:
     err = getattr(r, "stderr", None) or ""
     if isinstance(err, bytes):
         err = err.decode("utf-8", "replace")
-    verdict = tmux_probe.classify(rc, err)
+    # The Windows multiplexer says "absent" with exit 1 and no message; its session list settles it.
+    verdict = tmux_probe.confirm_absent(
+        rc, err, name,
+        lambda: runner(["tmux", "-S", socket, "list-sessions", "-F", "#{session_name}"],
+                       capture_output=True, text=True))
     if verdict is True:
         return "exists", ""
+    if verdict is False and os.name == "nt" and not _server_gone(name):
+        return "unknown", "tmux does not name the session, but its server process was not seen to end"
     if verdict is False:
         return "absent", err.strip()
     return "unknown", f"tmux exited {rc}: {err.strip() or '(no message)'}"
@@ -221,7 +301,7 @@ def pane_pid(name: str, socket=None, runner=_run) -> int | None:
     "no beat this time" rather than failing the whole spawn over it.
     """
     try:
-        r = runner(["tmux", "-S", socket or default_socket(), "list-panes",
+        r = runner(["tmux", "-S", spelled_socket(socket), "list-panes",
                     "-t", name, "-F", "#{pane_pid}"])
     except Exception:                                        # noqa: BLE001
         return None
@@ -256,7 +336,7 @@ def start_worker_beat(workspace, worker_id: str, watch_pid: int, *,
         popen([sys.executable, str(script), "--workspace", str(workspace),
               "--kind", "worker", "--id", worker_id, "--watch-pid", str(watch_pid)],
              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-             start_new_session=True)
+             **launch_hooks.background())
     except OSError:
         return False
     return True
@@ -270,7 +350,8 @@ def session_exists(name: str, socket=None, runner=_run) -> bool:
 
 def core_runtime(repo, runner=_run) -> str:
     """The runtime the core is configured for; fresh workers default to it."""
-    r = runner(["bash", str(Path(repo) / "scripts" / "sutando-config.sh"), "core-runtime"])
+    # `bash` on POSIX; on Windows the Git for Windows shell by path (a bare name can be WSL's).
+    r = runner([bash_exe(), shell_path(Path(repo) / "scripts" / "sutando-config.sh"), "core-runtime"])
     return ((r.stdout or "").strip() if r.returncode == 0 else "") or "claude"
 
 
@@ -316,7 +397,7 @@ def plan(workspace, repo, *, runtime: str = "claude", cwd: str = "",
          socket=None, label: str = "", worker_id=None) -> dict:
     """What a spawn would create. Pure — no side effects, so it is reviewable
     before anything exists and testable without tmux."""
-    socket = socket or default_socket()
+    socket = spelled_socket(socket)
     worker_id = worker_id or wi.new_worker_id()
     delivery_dir = str(pd.deliveries_dir(workspace, worker_id))
     skipped: list = []
@@ -332,8 +413,8 @@ def plan(workspace, repo, *, runtime: str = "claude", cwd: str = "",
         "delivery_dir": delivery_dir,
         "tmux": {"socket": socket, "session_name": wi.tmux_session_name(worker_id)},
         # Absolute, from `repo`: relative, `cwd` would pick which code runs.
-        "launcher_argv": ["bash", str(Path(repo) / LAUNCHER)],
-        "env": {"SUTANDO_TMUX_SOCKET": socket,
+        "launcher_argv": [bash_exe(), shell_path(Path(repo) / LAUNCHER)],
+        "env": _shell_env({"SUTANDO_TMUX_SOCKET": socket,
                 "SUTANDO_TMUX_SESSION": wi.tmux_session_name(worker_id),
                 "SUTANDO_INSTANCE_ID": worker_id,
                 # What say/mention/notify stamp as space.ag2.worker; pool delivery
@@ -354,7 +435,7 @@ def plan(workspace, repo, *, runtime: str = "claude", cwd: str = "",
                 "SUTANDO_POOL_DELIVERY_SCRIPT": str(_SCRIPTS / "pool_delivery.py"),
                 # The owner's per-worker plugin opt-in (pool_manage.py plugins), one per line;
                 # always set, so a value inherited from the caller never loads into this worker.
-                "SUTANDO_WORKER_PLUGIN_DIRS": "\n".join(plugin_dirs)},
+                "SUTANDO_WORKER_PLUGIN_DIRS": "\n".join(plugin_dirs)}),
     }
 
 
@@ -472,7 +553,7 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
     from inside the agent exactly as the core does. It is last because it is
     the only part that starts reading.
     """
-    socket = socket or default_socket()
+    socket = spelled_socket(socket)
     # Rooms are bound to a worker's id and inbox, so re-minting either would
     # leave every binding pointing at nothing. Only the run is new.
     resumed_id = wi.worker_for_session(workspace, resume) if resume else None
@@ -538,7 +619,7 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
             rec = {"worker_id": worker_id}
         else:
             rec = wi.create_worker(workspace, runtime=runtime, cwd=str(cwd or repo),
-                                   host=os.uname().nodename, session_id=session_id,
+                                   host=host_name(), session_id=session_id,
                                    tmux_socket=socket, worker_id=worker_id)
         Path(p["delivery_dir"]).mkdir(parents=True, exist_ok=True)
 

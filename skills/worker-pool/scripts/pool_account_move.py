@@ -34,7 +34,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ModuleNotFoundError:  # Windows: file_lock's byte-range lock stands in
+    fcntl = None
 import hashlib
 import json
 import os
@@ -167,6 +170,14 @@ def _seat_lock(workspace, name: str):
     path = Path(workspace) / "state" / f".{name}.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a+b") as fh:
+        if fcntl is None:
+            from file_lock import lock_fd, unlock_fd
+            lock_fd(fh.fileno())
+            try:
+                yield
+            finally:
+                unlock_fd(fh.fileno())
+            return
         fcntl.flock(fh, fcntl.LOCK_EX)
         try:
             yield

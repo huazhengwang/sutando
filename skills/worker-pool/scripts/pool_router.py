@@ -18,7 +18,10 @@ recipient is how a task reaches someone the owner never addressed.
 from __future__ import annotations
 
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import os
 import sys
 import time
@@ -27,6 +30,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # helpers live in the core; repo root is parents[3] from this directory
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 import pool_attribution as pa  # noqa: E402
 import pool_delivery as pd  # noqa: E402
@@ -252,7 +257,8 @@ def deliver_one(workspace, recipient: str, task_id: str,
                               and not _own_lane_task(workspace, recipient, task_id)):
             return "fenced"
         try:
-            fd = os.open(task_id + pd.PENDING_SUFFIX, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644, dir_fd=dfd)
+            fd = os.open(pd.under(dfd, task_id + pd.PENDING_SUFFIX), os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                         0o644, dir_fd=pd.fd_of(dfd))
         except FileExistsError:
             _attribute(workspace, recipient, task_id)
             return "already"
@@ -273,9 +279,9 @@ def _dirs_state(workspace, recipient: str) -> str:
 
 def _renew_sentinel(dfd: int, task_id: str) -> None:
     """A new inode renamed over the pending name: an event on that name and a fresh ctime and mtime."""
-    tmp = f".{task_id}.renew"
-    _write_lease(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644, dir_fd=dfd))
-    os.replace(tmp, task_id + pd.PENDING_SUFFIX, src_dir_fd=dfd, dst_dir_fd=dfd)
+    tmp, at = pd.under(dfd, f".{task_id}.renew"), pd.fd_of(dfd)
+    _write_lease(os.open(tmp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644, dir_fd=at))
+    os.replace(tmp, pd.under(dfd, task_id + pd.PENDING_SUFFIX), src_dir_fd=at, dst_dir_fd=at)
 
 
 def _write_lease(fd: int) -> None:

@@ -30,12 +30,20 @@ LAUNCHER = SCRIPTS / "launch-codex-worker-session.sh"
 
 
 def observer_env_args() -> list:
-    """The `-e` arguments the Codex worker launcher starts its observer session with."""
-    line = re.search(r'new-session -d -s "\$\{SESSION\}-observer"(.*?)\\\n', LAUNCHER.read_text())
-    return shlex.split(line.group(1))
+    """The `-e` arguments of each observer start in the Codex worker launcher (one per system)."""
+    lines = re.findall(r'new-session -d -s "\$\{SESSION\}-observer"(.*?)\\\n', LAUNCHER.read_text(encoding="utf-8"))
+    return [shlex.split(line) for line in lines]
 
 
-@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class ObserverStarts(unittest.TestCase):
+    def test_every_observer_start_clears_the_cores_mark(self):
+        starts = observer_env_args()
+        self.assertEqual(len(starts), LAUNCHER.read_text(encoding="utf-8").count('-s "${SESSION}-observer"'))
+        for args in starts:
+            self.assertEqual(args[:2], ["-e", "SUTANDO_CORE_SESSION="])
+
+
+@unittest.skipUnless(shutil.which("tmux") and os.name == "posix", "needs tmux with a POSIX shell in its sessions")
 class TestHelperSessions(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="hs", dir="/tmp"))
@@ -72,7 +80,10 @@ class TestHelperSessions(unittest.TestCase):
         argv = rem.input_watch_command(self.dir, REPO, WID, self.sock, "")
         watch = argv[argv.index("-s") + 2:argv.index("bash")]
         self.assertEqual(self._login_seen_by("watch", watch), "None")
-        self.assertEqual(self._login_seen_by("observer", observer_env_args()), "None")
+        starts = observer_env_args()
+        self.assertTrue(starts)
+        for n, args in enumerate(starts):
+            self.assertEqual(self._login_seen_by(f"observer{n}", args), "None", args)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import hashlib
 import importlib.util
 import json
@@ -42,6 +45,8 @@ def _sibling(name):
 
 sys.path.insert(0, str(_HERE))
 sys.path.insert(0, str(_HERE.parents[2] / "src"))
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 import pool_suspension  # noqa: E402
 import runtime_observation  # noqa: E402
 sup = _sibling("pool_supervise")

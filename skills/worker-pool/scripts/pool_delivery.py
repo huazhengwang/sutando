@@ -24,7 +24,10 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows: file_lock.FLOCK stands in, bound once src/ is importable
+    fcntl = None
 import json
 import logging
 import math
@@ -42,10 +45,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 
 from workspace_default import resolve_workspace  # noqa: E402
+if fcntl is None:
+    from file_lock import FLOCK as fcntl  # noqa: E402
 
 from delivery.task_dispatch import find_ready_result  # noqa: E402
 from task_disposition import ANSWERED, ARCHIVED, MISSING, task_disposition  # noqa: E402
-from pool_record import (RECIPIENT, DONE_STAGE, PENDING_STAGE,  # noqa: E402
+from pool_record import (RECIPIENT, is_junction, DONE_STAGE, PENDING_STAGE,  # noqa: E402
                          RecipientAliasError, RecordState, read_record_state, record_path, require_own_dir,
                          require_recipient, workers_root)
 from worker_delivery import ACCEPTED_SUFFIX, LEGACY_ACCEPTED_SUFFIX, PENDING_SUFFIX  # noqa: E402
@@ -62,6 +67,44 @@ ARCHIVE_MAX_AGE_DAYS = 14
 
 # One suffix, substituted never appended: an accepted sentinel must not still
 # read as pending, or a reader re-takes its own in-flight work.
+
+# Windows has no descriptor for a directory: there `arbitration` yields the folder's path (refused
+# when it is a link). With a descriptor, `under` is the bare name and `fd_of` the descriptor.
+_DIR_FDS = os.open in os.supports_dir_fd
+
+
+def under(handle, name: str) -> str:
+    """`name` as the os call takes it under a directory handle from `arbitration`."""
+    return name if handle is None or isinstance(handle, int) else os.path.join(handle, name)
+
+
+def fd_of(handle):
+    """The `dir_fd` for that call: the descriptor, or None where the handle is a path."""
+    return handle if isinstance(handle, int) else None
+
+
+def _rename(src: str, dst: str, replace: bool = True, **dirs) -> None:
+    try:
+        os.rename(src, dst, **dirs)
+    except FileExistsError:
+        if _DIR_FDS or not replace:
+            raise
+        # rename() on Windows refuses an existing name; replace() is the POSIX rename.
+        os.replace(src, dst)
+
+
+def _close(handle) -> None:
+    if isinstance(handle, int):
+        os.close(handle)
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink, or on Windows a junction: either names another folder. Raises OSError when unreadable."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or is_junction(info)
 
 # `~`: the bridge encodes a channel instance into the id (task-<inst>~<id>).
 _SENTINEL = re.compile(
@@ -286,7 +329,7 @@ def _withdraw_locked(workspace, recipient: str, task_id: str, dfd: int) -> None:
     name = find_in(dfd, task_id)
     if name is not None:
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(name, dir_fd=dfd)
+            os.unlink(under(dfd, name), dir_fd=fd_of(dfd))
 
 
 # What a worker still owes: delivered and unanswered, accepted or not.
@@ -463,7 +506,7 @@ def _migrate_locked(workspace, recipient: str, own_tasks, own_origin) -> dict:
                         if regular_file_state(name, dir_fd=dfd) == "regular":
                             _move_into_archive(dfd, afd, name)
                 finally:
-                    os.close(afd)
+                    _close(afd)
                 out["moved"].append(task_id)
     return out
 
@@ -530,6 +573,15 @@ def regular_file_state(path, dir_fd=None) -> str:
     Only the first three are verdicts about the path; "unknown" is about this call.
     O_NONBLOCK: a FIFO at the name would otherwise block the open with no writer.
     With `dir_fd`, `path` is a name resolved against that open directory."""
+    if not _DIR_FDS:
+        # No O_NOFOLLOW there and a directory cannot be opened: the entry itself is read instead.
+        try:
+            mode = os.lstat(under(dir_fd, str(path))).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return "absent"
+        except OSError:
+            return "unknown"
+        return "regular" if stat.S_ISREG(mode) else "non-regular"
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
     except (FileNotFoundError, NotADirectoryError):
@@ -617,6 +669,25 @@ def arbitration(workspace, recipient: str, _between_validation_and_open=None, _a
     d.mkdir(parents=True, exist_ok=True)
     if _between_validation_and_open:
         _between_validation_and_open()
+    if not _DIR_FDS:
+        # Windows: the same lock, by path. A folder that is a link is refused here, once.
+        if _is_link(d):
+            raise OSError(errno.ELOOP, "recipient directory is a symlink alias", str(d))
+        lfd = os.open(str(d / LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            if not stat.S_ISREG(os.fstat(lfd).st_mode):
+                raise OSError(errno.EINVAL, "lock entry is not a regular file", LOCK_NAME)
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            try:
+                if _after_lock:
+                    _after_lock()
+                yield str(d)
+            finally:
+                # A byte-range lock there is released explicitly, before the descriptor closes.
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+        finally:
+            os.close(lfd)
+        return
     dfd = os.open(str(d), os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
     try:
         lfd = os.open(LOCK_NAME, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o644, dir_fd=dfd)
@@ -644,7 +715,11 @@ def accept(sentinel: Path) -> Path:
         # replace work in flight. (A racing loser's source is gone: OSError.)
         if regular_file_state(dst.name, dir_fd=dfd) == "regular" and regular_file_state(sentinel.name, dir_fd=dfd) == "regular":
             raise NotDelivered(f"already accepted: {dst.name}")
-        os.rename(sentinel.name, dst.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        try:
+            _rename(under(dfd, sentinel.name), under(dfd, dst.name), replace=False,
+                    src_dir_fd=fd_of(dfd), dst_dir_fd=fd_of(dfd))
+        except FileExistsError as e:
+            raise NotDelivered(f"already accepted: {dst.name}") from e
     return dst
 
 
@@ -655,7 +730,7 @@ def release(sentinel: Path) -> Path:
         raise NotDelivered(f"not an accepted sentinel: {sentinel.name}")
     dst = sentinel.with_name(got[0] + PENDING_SUFFIX)
     with arbitration(sentinel.parent.parent.parent, sentinel.parent.name) as dfd:
-        os.rename(sentinel.name, dst.name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        _rename(under(dfd, sentinel.name), under(dfd, dst.name), src_dir_fd=fd_of(dfd), dst_dir_fd=fd_of(dfd))
     return dst
 
 
@@ -685,7 +760,8 @@ def reconcile_interrupted(workspace: Path, recipient: str) -> list[str]:
                 if _residue_state(ws, recipient, task_id, name) != "died-mid-work":
                     continue
                 try:
-                    os.rename(name, task_id + PENDING_SUFFIX, src_dir_fd=dfd, dst_dir_fd=dfd)
+                    _rename(under(dfd, name), under(dfd, task_id + PENDING_SUFFIX),
+                            src_dir_fd=fd_of(dfd), dst_dir_fd=fd_of(dfd))
                 except FileNotFoundError:
                     continue
                 released.append(task_id)
@@ -818,7 +894,7 @@ def archive_finished(workspace, recipient: str, *, dry_run: bool = False,
                     if regular_file_state(name, dir_fd=dfd) == "regular":
                         _move_into_archive(dfd, afd, name)
             finally:
-                os.close(afd)
+                _close(afd)
         out["archived"].append(t)
     return out
 
@@ -834,8 +910,20 @@ def _past(deadline: Optional[float]) -> bool:
 def _open_archive(dfd: int) -> int:
     """The recipient's `archive/`, created if absent and opened without following a link."""
     with contextlib.suppress(FileExistsError):
-        os.mkdir(ARCHIVE_DIR, 0o755, dir_fd=dfd)
+        os.mkdir(under(dfd, ARCHIVE_DIR), 0o755, dir_fd=fd_of(dfd))
+    if not _DIR_FDS:
+        return _archive_path(dfd)
     return os.open(ARCHIVE_DIR, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dfd)
+
+
+def _archive_path(folder: str) -> str:
+    """Windows: `archive/` under a recipient folder by path, refused unless it is a real directory."""
+    path = Path(folder) / ARCHIVE_DIR
+    if _is_link(path):
+        raise OSError(errno.ELOOP, "archive directory is a link", str(path))
+    if not stat.S_ISDIR(os.lstat(path).st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "archive is not a directory", str(path))
+    return str(path)
 
 
 def prune_archive(workspace, recipient: str, *, max_age_days: float = ARCHIVE_MAX_AGE_DAYS,
@@ -848,30 +936,39 @@ def prune_archive(workspace, recipient: str, *, max_age_days: float = ARCHIVE_MA
     Returns the names removed.
     """
     cutoff = (time.time() if now is None else now) - max_age_days * 86400
-    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        dfd = os.open(str(deliveries_dir(workspace, recipient)), flags)
-    except FileNotFoundError:
-        return []
-    try:
+    if not _DIR_FDS:
+        folder = deliveries_dir(workspace, recipient)
+        if _is_link(folder):
+            raise OSError(errno.ELOOP, "recipient directory is a symlink alias", str(folder))
         try:
-            afd = os.open(ARCHIVE_DIR, flags, dir_fd=dfd)
+            afd = _archive_path(str(folder))
         except FileNotFoundError:
             return []
-    finally:
-        os.close(dfd)
+    else:
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            dfd = os.open(str(deliveries_dir(workspace, recipient)), flags)
+        except FileNotFoundError:
+            return []
+        try:
+            try:
+                afd = os.open(ARCHIVE_DIR, flags, dir_fd=dfd)
+            except FileNotFoundError:
+                return []
+        finally:
+            os.close(dfd)
     removed = []
     try:
         for name in sorted(os.listdir(afd)):
             try:
-                st = os.stat(name, dir_fd=afd, follow_symlinks=False)
+                st = os.stat(under(afd, name), dir_fd=fd_of(afd), follow_symlinks=False)
                 if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
-                    os.unlink(name, dir_fd=afd)
+                    os.unlink(under(afd, name), dir_fd=fd_of(afd))
                     removed.append(name)
             except OSError:
                 continue
     finally:
-        os.close(afd)
+        _close(afd)
     return removed
 
 
@@ -880,12 +977,12 @@ def _move_into_archive(dfd: int, afd: int, name: str) -> None:
     dst, n = name, 0
     while True:
         try:
-            os.link(name, dst, src_dir_fd=dfd, dst_dir_fd=afd)
+            os.link(under(dfd, name), under(afd, dst), src_dir_fd=fd_of(dfd), dst_dir_fd=fd_of(afd))
             break
         except FileExistsError:
             n += 1
             dst = f"{name}.{n}"
-    os.unlink(name, dir_fd=dfd)
+    os.unlink(under(dfd, name), dir_fd=fd_of(dfd))
 
 
 def sentinel_retirable(workspace, recipient: str, task_id: str) -> bool:

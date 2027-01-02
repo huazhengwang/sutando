@@ -627,6 +627,9 @@ def watcher_sentinel_paths(state_dir) -> "list[Path]":
 if __name__ == "__main__":
     # Path resolution for shell callers, so there is no second implementation
     # of the identity encoding to keep in step with this one.
+    if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
+        # A shell keeps the carriage return Windows would print, and reads UTF-8.
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     if len(sys.argv) >= 3 and sys.argv[1] == "watcher-sentinel":
         print(watcher_sentinel_path(sys.argv[2]))
     elif len(sys.argv) >= 3 and sys.argv[1] == "handler-fallbacks-dir":

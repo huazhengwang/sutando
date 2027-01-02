@@ -23,7 +23,7 @@ except (OSError, ValueError):
     sys.exit(1)
 if not isinstance(handler, str) or not handler or not os.path.isfile(handler) or not os.access(handler, os.X_OK):
     sys.exit(1)
-print(handler)
+sys.stdout.buffer.write(os.fsencode(handler) + b"\n")  # no carriage return from a native Windows Python
 ' "$cfg"
 }
 

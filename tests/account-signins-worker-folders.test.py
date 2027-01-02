@@ -569,7 +569,7 @@ class FreshReader(Folders):
         self.assertIs(cs.switch(self.ws, self.w1, KA)[0], True)
         self.assertEqual(json.loads((moved / ".claude.json").read_text())["oauthAccount"], A)
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads and writes past the modes")
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 0)() == 0, "root and Windows read and write past the modes")
     def test_a_worker_whose_folder_cannot_be_searched_or_written_stays_signed_in(self):
         self.save(A, "a")
         self.live(self.w1, A, "a")

@@ -3,7 +3,7 @@
 # AG2_MCP_WORKER_CREDENTIAL; a failed compose prints `[]`, a seat with no resolver, which the proxy refuses.
 worker_mcp_credential() {
   local repo="$1" py="$2" worker="$3" ws="${4:-}" err out core=""
-  [ -z "$(worker_act_as_core "$repo" "$py")" ] || core=--allow-core
+  [ "$(worker_act_as_core "$repo" "$py")" != 1 ] || core=--allow-core
   err="$(mktemp)"
   out="$("${py:-python3}" "$repo/scripts/connections.py" ${ws:+--workspace "$ws"} worker-mcp-credential-argv \
     --worker "$worker" --repo "$repo" --python "$py" $core 2>"$err")" \
@@ -19,7 +19,7 @@ worker_mcp_credential() {
 worker_act_as_core() {
   "${2:-python3}" -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1] + "/src"); import connections
 m = pathlib.Path(sys.argv[1]) / "skills/worker-pool/manifest.json"
-print(1 if connections.pool_act_as_core_configured(manifest=m) else "")' "$1" 2>/dev/null || true
+sys.stdout.write("1" if connections.pool_act_as_core_configured(manifest=m) else "")' "$1" 2>/dev/null || true
 }
 
 # worker_mcp_moved_servers REPO PYTHON [CLAUDE_CONFIG_DIR] warns, one line each, about the seat's MCP
@@ -53,6 +53,6 @@ worker_mcp_config() {
 # worker_pool_config REPO PYTHON KEY prints the worker-pool skill's KEY (CLI > env > .env > manifest), or nothing.
 worker_pool_config() {
   "${2:-python3}" -c 'import sys, pathlib; sys.path.insert(0, sys.argv[1] + "/src"); import skill_config
-print(skill_config.config_value(sys.argv[2], pathlib.Path(sys.argv[1]) / "skills/worker-pool/manifest.json"))' \
+sys.stdout.write(str(skill_config.config_value(sys.argv[2], pathlib.Path(sys.argv[1]) / "skills/worker-pool/manifest.json")))' \
     "$1" "$3" 2>/dev/null || true
 }
