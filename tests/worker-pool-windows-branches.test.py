@@ -452,10 +452,7 @@ class RecordReader(unittest.TestCase):
 
             def swap():
                 path.unlink()
-                try:
-                    path.symlink_to(others)
-                except OSError:
-                    self.skipTest("no right to make a symlink here")
+                self.link(path, others.parent)
             with self.swapped(held, swap), self.assertRaises(OSError) as caught:
                 reader.read_record_state(path)
             self.assertEqual(caught.exception.errno, errno.ELOOP)

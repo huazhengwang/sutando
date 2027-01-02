@@ -31,6 +31,8 @@ from _helpers.launch_seat import seat_env
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
+from _helpers.worker_runtime import needs_claude_code
+
 import contextlib
 import importlib.util as u
 import io
@@ -229,6 +231,7 @@ class Seat(unittest.TestCase):
 
 
 class SignedInToAnotherAccount(Seat):
+    @needs_claude_code
     def test_a_seat_parked_at_the_limit_menu_restarts_and_its_card_closes_without_a_tap(self):
         self.owe("task-1")
         self.owe("task-2", accepted=True)
@@ -259,6 +262,7 @@ class SignedInToAnotherAccount(Seat):
         self.tick()
         self.assertEqual(len(self.asked), 1, "restarted once")
 
+    @needs_claude_code
     def test_a_seat_whose_turn_was_refused_under_the_wait_banner_restarts_too(self):
         self.tick(BANNER)
         self.sign_in("B")
@@ -273,6 +277,7 @@ class SignedInToAnotherAccount(Seat):
             self.tick(MENU, advance=400.0)
         self.assertEqual(len(self.asked), 1, "the limit it shows now is the new account's own")
 
+    @needs_claude_code
     def test_a_third_account_restarts_it_again(self):
         self.tick(MENU)
         self.sign_in("B")
@@ -335,6 +340,7 @@ class NeverOtherwise(Seat):
             self.tick(MENU)
         self.assertEqual(self.asked, [])
 
+    @needs_claude_code
     def test_a_worker_on_its_own_folder_follows_that_folders_sign_in_only(self):
         import worker_claude_folder
         own = worker_claude_folder.folder(self.cfg, WID)
@@ -461,6 +467,7 @@ class ThePoolsOwnChecks(Seat):
         self.assertEqual((out["result"], self.spawned), ("failed", []))
         self.assertFalse(sup.is_paused(self.ws, WID))
 
+    @needs_claude_code
     def test_an_owner_stop_between_the_take_down_and_the_start_is_kept(self):
         self.park()
         real = rem.restart
@@ -558,6 +565,7 @@ class ThePoolsOwnChecks(Seat):
         self.assertEqual((self.retry()["result"], self.kills, self.spawned), ("failed", [], []))
         self.assertTrue(sup.is_paused(self.ws, WID))
 
+    @needs_claude_code
     def test_a_seat_whose_start_fails_after_the_kill_still_reads_as_dead(self):
         self.park()
         self.owe("task-1")

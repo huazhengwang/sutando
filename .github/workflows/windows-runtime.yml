@@ -424,6 +424,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { $failures += 'worker-pool-windows-branches.test.py failed' }
           python tests/codex-pool-worker-windows-port.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'codex-pool-worker-windows-port.test.py failed' }
+          python tests/_helpers/windows_worker_suites.py
+          if ($LASTEXITCODE -ne 0) { $failures += 'windows_worker_suites.py failed' }
           python tests/install-claude-hooks-filters.test.py
           if ($LASTEXITCODE -ne 0) { $failures += 'install-claude-hooks-filters.test.py failed' }
           python tests/watch-tasks-stream-announces-while-running.test.py

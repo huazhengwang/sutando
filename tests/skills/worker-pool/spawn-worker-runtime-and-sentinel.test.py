@@ -26,6 +26,9 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 SCRIPTS = Path(__file__).resolve().parents[3] / "skills/worker-pool/scripts"
+sys.path.insert(0, str(REPO / "tests"))
+from _helpers.git_bash import bash  # noqa: E402
+from _helpers.worker_runtime import ANY, runs_bash  # noqa: E402
 
 # From its path, not off sys.path: the module bootstraps src/ itself for
 # exactly this caller, and pre-inserting it would leave that unrun.
@@ -52,9 +55,9 @@ class Runner:
                     label = plistlib.load(fh)["Label"]
                 self.loaded.add(f"gui/{os.getuid()}/{label}")
             return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[0] == "bash" and argv[1].endswith("sutando-config.sh"):
+        if runs_bash(argv) and argv[1].endswith("sutando-config.sh"):
             return subprocess.CompletedProcess(argv, 0, self.runtime + "\n", "")
-        if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+        if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
             self.launches.append(argv)
             self.existing.add((kw.get("env") or {}).get("SUTANDO_TMUX_SESSION", ""))
             return subprocess.CompletedProcess(argv, 0, "", "")
@@ -133,14 +136,14 @@ class TestRuntimeSelector(unittest.TestCase):
         self.assertEqual(p["env"]["SUTANDO_WORKER_RUNTIME"], "claude")
 
     def test_the_spawn_launches_the_workers_own_script(self):
-        r = Runner()
+        r = Runner(runtime=ANY)
         got = sw.spawn(self.ws, REPO, runner=r, require_sentinel=False)
         if sys.platform == "darwin":
             self.assertEqual(Path(got["remedy_timer"]["plist"]).parent, self.la)
         self.assertEqual(len(r.launches), 1)
         argv = r.launches[0]
         self.assertNotIn("--runtime", argv)
-        self.assertEqual(got["runtime"], "claude")
+        self.assertEqual(got["runtime"], ANY)
 
     def test_a_runtime_without_worker_mode_is_refused(self):
         with self.assertRaises(sw.SpawnRefused) as e:
@@ -171,14 +174,14 @@ class TestRuntimeSelector(unittest.TestCase):
 
 class TestDispatcherHonoursTheSelector(unittest.TestCase):
     def test_the_dispatcher_refuses_a_runtime_it_cannot_launch(self):
-        r = subprocess.run(["bash", str(REPO / "src" / "agent" / "start-cli.sh"),
+        r = subprocess.run([bash(), str(REPO / "src" / "agent" / "start-cli.sh"),
                             "--runtime", "nonesuch"],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("unsupported core runtime: nonesuch", r.stderr)
 
     def test_a_selector_with_no_value_is_an_error_not_a_silent_default(self):
-        r = subprocess.run(["bash", str(REPO / "src" / "agent" / "start-cli.sh"),
+        r = subprocess.run([bash(), str(REPO / "src" / "agent" / "start-cli.sh"),
                             "--runtime"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2, r.stderr)
 
