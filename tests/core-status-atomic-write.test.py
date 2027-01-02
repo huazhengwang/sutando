@@ -56,6 +56,7 @@ def writer():
 
 def reader(index):
     target = wd.status_path("core-status.json", ws)
+    missing = 0
     while not stop.is_set():
         try:
             raw = target.read_text()
@@ -65,6 +66,14 @@ def reader(index):
             # A sharing denial during replacement is not a sample.
             stop.wait(0.001)
             continue
+        except FileNotFoundError:
+            # Windows can answer "not there" for a moment while the file is replaced: one more try.
+            missing += 1
+            if os.name != "nt" or missing == 2:
+                raise
+            stop.wait(0.001)
+            continue
+        missing = 0
         record = json.loads(raw)
         ts = record["ts"]
         expected = {"status": "running", "ts": ts}
@@ -74,6 +83,9 @@ def reader(index):
             raise AssertionError("incomplete status record")
         latest[index] = max(latest[index], ts)
         reads[index] += 1
+        if os.name == "nt":
+            # Windows cannot replace an open file: without a pause two readers can starve the writer.
+            stop.wait(0.001)
 
 
 def run_worker(fn, *args):
@@ -97,7 +109,8 @@ for t in threads:
 check(not any(t.is_alive() for t in threads), "all workers stopped")
 check(not errors, f"no worker errors or empty/missing reads ({errors})")
 check(writes > 1 and min(latest) > 1, f"both readers saw updates ({writes} writes, latest {latest})")
-check(sum(reads) > 500, f"reader sampled enough to be meaningful (got {reads})")
+# That pause can last a whole 15.6 ms timer tick, about 190 reads each in 3 s.
+check(sum(reads) > (100 if os.name == "nt" else 500), f"reader sampled enough to be meaningful (got {reads})")
 
 print("3. no temp files are left behind")
 strays = [f.name for f in wd.status_path("core-status.json", ws).parent.iterdir()
