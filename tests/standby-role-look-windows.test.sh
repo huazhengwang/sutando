@@ -61,6 +61,12 @@ kill "$helper"; wait "$helper" 2>/dev/null; rm "$S"/*.pid
 START=3000; VERDICT=unknown; ROLE_LOOK_AT=0
 minute; check "Windows: an unknown answer is asked again each time" 30 "$(asked)"
 
+START=3500; VERDICT=no; ROLE_LOOK_AT=0; ROLE_INBOX=""; TASKS_DIR="$WORK/ws/later"
+minute; check "Windows: no inbox yet: asked each time" 30 "$(asked)"
+( trap - EXIT; set -e; look_at_role ); check "Windows: no inbox yet, under set -e" "0 1" "$? $(asked)"
+mkdir "$TASKS_DIR"; START=3600; minute; START=3700; minute; check "Windows: the inbox came later: asked once, then no stays no" 1 "$(asked)"
+TASKS_DIR="$WORK/ws/tasks"; look_at_role; look_at_role; check "Windows: that inbox is the one it keeps to" 2 "$(asked)"
+
 START=4000; VERDICT=no; ROLE_STATE_DIR=""
 minute; check "elsewhere: asked each time" 30 "$(asked)"
 

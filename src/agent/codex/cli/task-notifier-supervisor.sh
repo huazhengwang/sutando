@@ -212,6 +212,8 @@ look_at_role() {
     stamp="${rest%%;*}"; rest="${rest#*;}"; pid="${stamp##*=}"
     case "$pid" in ''|*[!0-9]*) ;; *) ! kill -0 "$pid" 2>/dev/null || alive=$((alive + 1)) ;; esac
   done
+  # A supervisor started before its inbox exists learns its place once it does.
+  [ -n "$ROLE_INBOX" ] || ROLE_INBOX="$(canonical_tasks_dir "$TASKS_DIR")" || ROLE_INBOX=""
   [ "$WATCHER_STAMPS/$alive" != "$ROLE_STAMPS" ] || [ "$SECONDS" -ge "$ROLE_LOOK_AT" ] || ! [ "$TASKS_DIR" -ef "$ROLE_INBOX" ] || return 0
   ROLE_NOW="$(session_role_verdict)"
   ROLE_STAMPS="$WATCHER_STAMPS/$alive"
