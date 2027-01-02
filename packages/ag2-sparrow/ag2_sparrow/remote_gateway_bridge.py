@@ -907,7 +907,7 @@ def _registry_row(identity: str, timeout: "float | None" = None) -> dict:
     answer holds no list: an empty answer says nothing about who the owner is."""
     # For a Muse the server shortens this list: only its own row has an owner and a DM, the others only an id.
     answer = (_req("GET", "/v1/agents") if timeout is None
-              else _req("GET", "/v1/agents", timeout=timeout))
+              else _req("GET", "/v1/agents", timeout=timeout, **_bound(timeout)))
     agents = answer.get("agents") if isinstance(answer, dict) else None
     if not isinstance(agents, list):
         raise http.client.IncompleteRead(b"")
@@ -942,7 +942,27 @@ _GATEWAY_TIMINGS = GatewayTimings(os.environ.get("REMOTE_GATEWAY_TIMINGS") == "1
 # click power; an unusable reading is not re-read before the retry window passes.
 HITL_OWNER_TTL_S = 300.0
 HITL_OWNER_RETRY_S = 30.0
-_HITL_OWNER = {"mxid": "", "at": 0.0, "bad_at": None}
+_HITL_OWNER = {"mxid": "", "at": 0.0, "bad_at": None, "unread": ""}
+#: `.unanswered` is {agent: why} for the list reads with no answer in this thread's outbound pass, else None.
+_PASS_READS = threading.local()
+
+
+def _unanswered_in_pass() -> "dict | None":
+    return getattr(_PASS_READS, "unanswered", None)
+
+
+@contextlib.contextmanager
+def _whole_reads():
+    """Reads made inside are bounded as whole requests, not per socket wait: a send check holds the lock."""
+    before, _PASS_READS.whole = getattr(_PASS_READS, "whole", False), True
+    try:
+        yield
+    finally:
+        _PASS_READS.whole = before
+
+
+def _bound(timeout: float) -> dict:
+    return {"deadline": time.monotonic() + timeout} if getattr(_PASS_READS, "whole", False) else {}
 _HITL_OWNER_LOCK = threading.Lock()  # single-writer: a delayed refresh must never clobber a newer one
 _hitl_owner_clock = time.monotonic
 
@@ -956,8 +976,11 @@ def _hitl_owner() -> str:
     now = _hitl_owner_clock()
     if _HITL_OWNER["mxid"] and 0 <= now - _HITL_OWNER["at"] < HITL_OWNER_TTL_S:
         return _HITL_OWNER["mxid"]
+    # A lookup that got no answer is tried again soon, but only by the sends that wait on it.
+    wait = (UNREAD_RECHECK_FIRST_S if _HITL_OWNER.get("unread") and _unanswered_in_pass() is not None
+            else HITL_OWNER_RETRY_S)
     bad_at = _HITL_OWNER["bad_at"]
-    if bad_at is not None and 0 <= now - bad_at < HITL_OWNER_RETRY_S:
+    if bad_at is not None and 0 <= now - bad_at < wait:
         return ""
     with _HITL_OWNER_LOCK:
         # Re-check under the lock: a concurrent caller may have already refreshed
@@ -966,17 +989,22 @@ def _hitl_owner() -> str:
         if _HITL_OWNER["mxid"] and 0 <= now - _HITL_OWNER["at"] < HITL_OWNER_TTL_S:
             return _HITL_OWNER["mxid"]
         bad_at = _HITL_OWNER["bad_at"]
-        if bad_at is not None and 0 <= now - bad_at < HITL_OWNER_RETRY_S:
+        if bad_at is not None and 0 <= now - bad_at < wait:
             return ""
+        unanswered, identity, unread = _unanswered_in_pass(), _reenroll_identity(), ""
+        if unanswered and identity in unanswered:
+            return ""  # this pass already asked and got no answer
         try:
             owner = _registry_owner(timeout=10)[0]
         except Exception as e:  # noqa: BLE001 - offline: unknown until the retry window passes
             _log(f"hitl: owner lookup failed ({diagnostics.describe(e)})")
-            owner = ""
+            owner, unread = "", _no_answer(e, 10)
+            if unanswered is not None:
+                unanswered[identity] = unread
         if not owner:
-            _HITL_OWNER.update(mxid="", bad_at=now)
+            _HITL_OWNER.update(mxid="", bad_at=_hitl_owner_clock(), unread=unread)
             return ""
-        _HITL_OWNER.update(mxid=owner, at=now, bad_at=None)
+        _HITL_OWNER.update(mxid=owner, at=now, bad_at=None, unread="")
         return owner
 
 
@@ -1016,7 +1044,7 @@ def _agent_not_in_room(exc: urllib.error.HTTPError) -> bool:
 def _room_seen(room: str, timeout: float) -> "tuple[frozenset, str, bool]":
     """_members_shown for one read of `room`; a read that failed says nothing."""
     try:
-        answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout)
+        answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout, **_bound(timeout))
     except urllib.error.HTTPError as e:
         return frozenset(), AGENT_NOT_IN_ROOM if _agent_not_in_room(e) else diagnostics.describe(e), False
     except Exception as e:  # noqa: BLE001 - unreadable is undecided, never a roster
@@ -2654,6 +2682,8 @@ def _hold_backoff_reset() -> None:
 # the gateway a registry read and a members read, and a hand-back wakes the drain at once.
 HOLD_RECHECK_FIRST_S = 30.0
 HOLD_RECHECK_MAX_S = 300.0
+# A send whose check got no answer: its reader is waiting, and the next read usually works.
+UNREAD_RECHECK_FIRST_S = 2.0
 _HOLD_BACKOFF: "dict[str, tuple]" = {}
 _hold_clock = time.monotonic
 
@@ -2670,15 +2700,21 @@ def _hold_not_due(what: str) -> bool:
     return entry is not None and entry[2] == _routing_mark() and _hold_clock() < entry[1]
 
 
-def _hold_checked(what: str, held: bool) -> None:
-    """Record the outcome of one check of `what`: held lengthens its wait, anything else ends it."""
+class UnreadHold(str):
+    """A hold because the check got no answer, not because of what it found; `why` says what failed."""
+    why = ""
+
+
+def _hold_checked(what: str, held: bool, first: float = HOLD_RECHECK_FIRST_S) -> None:
+    """Record the outcome of one check of `what`: held lengthens its wait, from `first` on; anything
+    else ends it."""
     if not held:
         _HOLD_BACKOFF.pop(what, None)
         return
     now = _hold_clock()
     for name in [n for n, e in _HOLD_BACKOFF.items() if now - e[1] > 4 * HOLD_RECHECK_MAX_S]:
         del _HOLD_BACKOFF[name]  # a file that left some other way is forgotten
-    delay = min(max(_HOLD_BACKOFF.get(what, (0.0,))[0] * 2, HOLD_RECHECK_FIRST_S), HOLD_RECHECK_MAX_S)
+    delay = min(max(_HOLD_BACKOFF.get(what, (0.0,))[0] * 2, first), HOLD_RECHECK_MAX_S)
     _HOLD_BACKOFF[what] = (delay, now + delay, _routing_mark())
 
 
@@ -2830,32 +2866,34 @@ def _hitl_send_hold(payload: dict) -> "str | None":
     return _owner_private_send_hold(room)
 
 
-def _hitl_sender(store=None):
+def _hitl_sender(store=None, posted: "list | None" = None):
     """The projection sender. Each card, edit or notice asks _hitl_send_hold right before it is
     posted; a held one gets no answer, so the projector records nothing, charges nothing and
-    retries it on a later pass. `send.kept_only()`: every send asked for was of a card kept from this owner."""
-    asked = {"kept": 0, "other": 0}
+    retries it on a later pass. What is posted is added to `posted`: a pass that posted nothing
+    was held here, not refused by the relay."""
 
     def send(payload: dict):
-        ids = _hitl_payload_ids(payload)
-        what = "hitl:" + ",".join(ids or ["unknown"])
+        what = "hitl:" + ",".join(_hitl_payload_ids(payload) or ["unknown"])
         if _hold_not_due(what):
-            kept = store is not None and any(store.projection(i).get("before_owner") for i in ids)
-            asked["kept" if kept else "other"] += 1
             return {}
-        before = None
+        began = time.monotonic()
         hold = _hitl_send_hold(payload)
         if hold is None:
-            hold = before = _card_before_owner(payload, store)
-        asked["other" if before is None else "kept"] += 1
-        _hold_checked(what, hold is not None)
+            hold = _card_before_owner(payload, store)
+        unread = isinstance(hold, UnreadHold)
+        _hold_checked(what, hold is not None, UNREAD_RECHECK_FIRST_S if unread else HOLD_RECHECK_FIRST_S)
         if hold is not None:
             _note_private_hold(what, hold)
-            _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
+            if unread:
+                _log(f"hitl: {hold} (the check took {time.monotonic() - began:.1f}s: "
+                     f"{hold.why or 'no reason given'}); checked again in {_HOLD_BACKOFF[what][0]:g}s")
+            else:
+                _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
             return {}
         _clear_private_hold(what)
+        if posted is not None:
+            posted.append(what)
         return _post_room_op(payload)
-    send.kept_only = lambda: asked["kept"] > 0 and not asked["other"]
     return send
 
 
@@ -2921,7 +2959,7 @@ def _project_hitl(log=print) -> int:
     scope = "" if primary else (re.sub(r"[^a-z0-9-]", "-", (GATEWAY_INSTANCE or "").lower())[:64].strip("-")
                                 or "lane")
     manager = HitlManager(_ClaimedStore(store, CARD_CLAIM, log, scope, primary) if CARD_CLAIM is not None else store)
-    done, refused, gave_up, failed, raised = [], [], [], False, None
+    done, refused, gave_up, posted, failed, raised = [], [], [], [], False, None
     # Each store gets its pass: a stuck card in one never holds back the other's.
     for drive in ("default", "claude-local"):
         try:
@@ -2930,8 +2968,7 @@ def _project_hitl(log=print) -> int:
             if drive == "claude-local":
                 got = _project_claude_local(mods, room, log)
             elif pending_ids(manager):
-                sender = _hitl_sender(store)
-                got = project_pass(manager, sender, room, describe=_http_error_body)
+                got = project_pass(manager, _hitl_sender(store, posted), room, describe=_http_error_body)
             else:
                 continue
         except Exception as e:  # noqa: BLE001 — re-raised below, after both passes
@@ -2942,8 +2979,8 @@ def _project_hitl(log=print) -> int:
         done += got.done
         refused += got.refused
         gave_up += got.failed
-        # A pass whose every send was rejected; one card's own refusal is not the relay's, nor is a card kept here.
-        failed = failed or (drive == "default" and not (got.done or got.refused or got.failed or sender.kept_only()))
+        # A pass whose every send was rejected; one card's own refusal is not the relay's, nor is a card held here.
+        failed = failed or (drive == "default" and bool(posted) and not (got.done or got.refused or got.failed))
     for req_id, event_id in done:
         log(f"hitl: projected {req_id} -> {event_id or 'no event id'}")
     for req_id, attempt, error, delay in refused:
@@ -3820,6 +3857,7 @@ def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> Non
     """One outbound pass: results, proactive, HITL projection, pending acks; each isolated."""
     # tuple(): kept distinct from the drain's test anchor — redundant once
     # the anchor is line-bounded, load-bearing until then.
+    _PASS_READS.unanswered = {}
     for tid in tuple(inflight):
         rfile = RESULTS_DIR / f"{tid}.txt"
         if tid not in first_seen and rfile.exists():
@@ -3854,6 +3892,7 @@ def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> Non
     for tid in [t for t in first_seen if t not in inflight]:
         ms = (time.monotonic() - first_seen.pop(tid)) * 1000.0
         _log(f"outbound worker: {tid} seen->retired {ms:.0f}ms (monotonic)")
+    _PASS_READS.unanswered = None
 
 
 def _outbound_worker(inflight: "set[str]") -> None:
@@ -11669,6 +11708,29 @@ def _task_thread_root(headers: dict, room: str) -> "str | None":
 
 #: The send-time membership read runs under the send lock, so it is bounded tighter than a refresh's.
 OWNER_DM_SEND_CHECK_TIMEOUT_S = 5.0
+#: The agent list is slower than the members read; one read per check gets what two used to share.
+OWNER_DM_LIST_TIMEOUT_S = 10.0
+
+
+def _listed_row(agent: str) -> "tuple[dict | None, str]":
+    """(the /v1/agents row of `agent`, "") from one read, or (None, why it could not be read)."""
+    if not agent:
+        return None, ""
+    unanswered = _unanswered_in_pass()
+    if unanswered and agent in unanswered:
+        return None, unanswered[agent]  # held on this pass's own read; an answer is never reused
+    try:
+        with _whole_reads():
+            return _registry_row(agent, OWNER_DM_LIST_TIMEOUT_S), ""
+    except Exception as e:  # noqa: BLE001 - an owner that cannot be read is unknown
+        why = _no_answer(e, OWNER_DM_LIST_TIMEOUT_S)
+        if unanswered is not None:
+            unanswered[agent] = why
+        return None, why
+
+
+def _no_answer(e: BaseException, waited: float) -> str:
+    return f"no answer in {waited:g} s" if _is_timeout(e) else diagnostics.describe(e)
 
 
 _OWNER_PRIVATE_KEY = "owner_private"
@@ -11698,15 +11760,16 @@ def _dm_members(room: str, agent: str, owner: str, timeout: float = 10) -> "tupl
             else ROOM_EXACT if ids == {agent, owner} else ROOM_MISSING), why
 
 
-def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = False) -> OwnerDmFacts:
+def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = False,
+                    listed: "tuple | None" = None) -> OwnerDmFacts:
     """Whether `owner` (with none, whoever is registered) is the registered owner of `agent`, and whether only
     the two are in `room`: each read once, for this send. A name or a member that was read counts even in an
-    answer that is otherwise unusable. `owner_first` leaves the members unread when the owner was not read."""
-    row, detail = None, []
-    try:
-        row = _registry_row(agent, OWNER_DM_SEND_CHECK_TIMEOUT_S) if agent else None
-    except Exception as e:  # noqa: BLE001 - an owner that cannot be read is unknown
-        detail.append(diagnostics.describe(e))
+    answer that is otherwise unusable. `owner_first` leaves the members unread when the owner was not read.
+    `listed` is (identity, *_listed_row) when this check already read the list; another identity's says nothing."""
+    if listed is not None and listed[0] != agent:
+        return OwnerDmFacts(NOT_READ, NOT_READ, "this connection's agent changed during the check")
+    row, unread = _listed_row(agent) if listed is None else listed[1:]
+    detail = [unread] if unread else []
     named = str((row or {}).get("owner") or "")
     if row is not None and not named:
         return OwnerDmFacts(OWNER_NOBODY, NOT_READ)  # the list always holds the caller: its silence is an answer
@@ -11716,7 +11779,8 @@ def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = 
         return OwnerDmFacts(OWNER_OTHER, NOT_READ)
     if not room or not named and (owner_first or not owner):
         return OwnerDmFacts(OWNER_SAME if named else NOT_READ, NOT_READ, "; ".join(detail))
-    members, why = _dm_members(room, agent, owner, OWNER_DM_SEND_CHECK_TIMEOUT_S)
+    with _whole_reads():
+        members, why = _dm_members(room, agent, owner, OWNER_DM_SEND_CHECK_TIMEOUT_S)
     detail += [why] if why else []
     return OwnerDmFacts(OWNER_SAME if named else NOT_READ, members, "; ".join(detail))
 
@@ -11737,7 +11801,7 @@ def _owner_private_binding(name: str, room: str) -> "dict | None":
     return {"agent": agent, "owner": owner}
 
 
-def _owner_dm_send_hold(room, bound=None) -> "str | None":
+def _owner_dm_send_hold(room, bound=None, listed=None) -> "str | None":
     """Why an owner-private send must wait, or None: the one guard every such send passes right
     before it leaves. The owner and the room's members are read again for this send, and it goes
     only when they are exactly the agent and its owner. With `bound` (what its item stored when
@@ -11748,7 +11812,14 @@ def _owner_dm_send_hold(room, bound=None) -> "str | None":
     agent, owner = _reenroll_identity(), bound.get("owner") if isinstance(bound, dict) else ""
     if isinstance(bound, dict) and (not agent or bound.get("agent") != agent):
         return f"a message queued for another connection's agent is not this connection's to send to {room}; held"
-    facts = _owner_dm_facts(room, agent, owner, owner_first=True)
+    facts = _owner_dm_facts(room, agent, owner, owner_first=True, listed=listed)
+    why = f" ({facts.detail})" if facts.detail else ""
+    unread = None
+    if facts.owner == NOT_READ:
+        unread = UnreadHold(f"owner DM {room}: its owner could not be read from the agent list{why}; held, not posted")
+        unread.why = facts.detail
+        if isinstance(bound, dict) and owner:
+            return unread
     if isinstance(bound, dict) and (not owner or facts.owner != OWNER_SAME):
         return f"the owner this message was queued for is not this connection's owner now; held, not posted to {room}"
     if (facts.owner, facts.members) == (OWNER_SAME, ROOM_EXACT):
@@ -11758,22 +11829,29 @@ def _owner_dm_send_hold(room, bound=None) -> "str | None":
         # the next pass then holds the message unclaimed until a private owner DM is read again.
         _ROUTING["next"] = 0.0
         return f"owner DM {room} has members besides the agent and its owner; held, not posted"
-    return f"owner DM {room}: its members could not be read as exactly the agent and its owner; held, not posted"
+    if unread is not None and facts.members in (NOT_READ, ROOM_EXACT):
+        return unread
+    hold = f"owner DM {room}: its members could not be read as exactly the agent and its owner{why}; held, not posted"
+    if facts.members == NOT_READ and facts.owner == OWNER_SAME:
+        hold = UnreadHold(hold)
+        hold.why = facts.detail
+    return hold
 
 
 def _owner_private_send_hold(room, bound=None) -> "str | None":
     """Why an owner-private send must wait, or None: held when the registry, read for this send,
     names a different owner DM than this room; otherwise whatever _owner_dm_send_hold says. A
     registry that names no owner DM, or cannot be read here, decides nothing. Never re-routes."""
+    listed = None
     if isinstance(bound, dict) or (room and room == _ROUTING["owner_dm"]):
-        try:
-            named = _registry_owner(OWNER_DM_SEND_CHECK_TIMEOUT_S)[1]
-        except Exception:  # noqa: BLE001 - this read holds nothing; the guard below makes its own
-            named = ""
+        identity = _reenroll_identity()
+        listed = (identity, *_listed_row(identity))  # the one list read of this check; the guard uses it too
+        row = listed[1] or {}
+        named = gateway_instance.owner_room_candidate(str(row.get("owner_dm_room") or ""), identity) if identity else ""
         if named and named != room:
             _ROUTING["next"] = 0.0  # the refresh is due: it reads the owner DM the registry names now
             return f"the registry names another owner DM than {room} for this connection; held, not posted"
-    return _owner_dm_send_hold(room, bound)
+    return _owner_dm_send_hold(room, bound, listed)
 
 
 def _about_ts(item_id: str) -> "int | None":
@@ -12167,11 +12245,13 @@ def _post_proactive() -> None:
                 _retire_proactive(claim, f, _archive_dir())
                 continue
             if bound is None:
-                _hold_checked(f.name, True)
-                _note_private_hold(f.name, "it cannot be bound to this connection's agent, owner and owner DM")
+                unread = "" if _hitl_owner() else _HITL_OWNER.get("unread") or ""
+                why = f": its owner could not be read from the agent list ({unread})" if unread else ""
+                _hold_checked(f.name, True, UNREAD_RECHECK_FIRST_S if unread else HOLD_RECHECK_FIRST_S)
+                _note_private_hold(f.name, "it cannot be bound to this connection's agent, owner and owner DM" + why)
                 _log_backoff(("owner-private-unbound", f.name),
                              f"proactive {f.name} held: it cannot be bound to this connection's agent, owner and "
-                             "owner DM right now; nothing was queued or sent")
+                             f"owner DM right now{why}; nothing was queued or sent")
                 _hand_back(claim, f)
                 continue
             envelope[_OWNER_PRIVATE_KEY] = bound
@@ -12358,7 +12438,8 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     if result.status is DrainStatus.ATTEMPTED:
         _log(f"proactive send for {f.name} was not delivered ({result.detail}) — will retry")
     elif result.status is DrainStatus.DEFERRED and seen.get("owner_private_hold"):
-        _hold_checked(f.name, True)
+        unread = isinstance(seen["owner_private_hold"], UnreadHold)
+        _hold_checked(f.name, True, UNREAD_RECHECK_FIRST_S if unread else HOLD_RECHECK_FIRST_S)
         _note_private_hold(f.name, result.detail)
         _log_backoff(("proactive-deferred", f.name), f"proactive {f.name} deferred ({result.detail}) — not sent yet")
     elif result.status is DrainStatus.DEFERRED:

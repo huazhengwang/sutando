@@ -441,18 +441,106 @@ def main() -> int:
 
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
     (ws / "results" / "proactive-plain-6.txt").write_text("[dm-only]\nfor the owner\n", encoding="utf-8")
-    real_registry, calls = mod._registry_row, []
+    real_registry, calls, logged = mod._registry_row, [], []
 
-    def fails_for_the_extra_read(identity, timeout=None):
+    def no_answer_for_the_check(identity, timeout=None):
         calls.append(timeout)
-        if len(calls) == 2:  # the binding's read, then this one, then the guard's own
-            raise OSError("registry unreachable")
+        if len(calls) > 1:  # the first read binds the queued message to its owner; the next is the check's
+            raise TimeoutError("timed out")
         return real_registry(identity, timeout)
-    mod._registry_row = fails_for_the_extra_read
+    mod._registry_row, real_log = no_answer_for_the_check, mod._log
+    mod._log = lambda line: logged.append(line)
+    mod._post_proactive()
+    mod._registry_row, mod._log = real_registry, real_log
+    holds = (ws / "state" / "owner-private-holds.json").read_text()
+    check(gw.posts == [] and len(calls) == 2,
+          f"j) the check reads the list once, and with no answer nothing is sent ({calls})")
+    check("its owner could not be read from the agent list (no answer in 10 s)" in holds
+          and "its members could not be read" not in holds + "".join(logged),
+          f"j) the hold names what was not read, not the members: {holds}")
+    mod._hold_backoff_reset()
+    calls.clear()
+    mod._registry_row = lambda identity, timeout=None: (calls.append(timeout), real_registry(identity, timeout))[1]
     mod._post_proactive()
     mod._registry_row = real_registry
-    check(gw.rooms() == [DM_A] and len(calls) >= 3,
-          f"j) the extra read failing holds nothing: the guard's own read decides, and it is sent ({len(calls)} reads)")
+    check(gw.rooms() == [DM_A] and len(calls) == 1,
+          f"j) the next check that gets an answer sends it, from one list read ({calls})")
+
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    (ws / "results" / "proactive-plain-7.txt").write_text("[dm-only]\nfor the owner\n", encoding="utf-8")
+    real_listed, real_identity = mod._listed_row, mod._reenroll_identity
+
+    def identity_changes_after_the_list(agent):
+        got = real_listed(agent)
+        mod._reenroll_identity = lambda: "@another.agent:example.org"
+        return got
+    mod._listed_row = identity_changes_after_the_list
+    mod._post_proactive()
+    mod._listed_row, mod._reenroll_identity = real_listed, real_identity
+    check(gw.posts == [], f"j) an agent identity that changed after the list read holds the send: {gw.rooms()}")
+
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)  # a card carries no binding of its own
+    real_listed, real_identity = mod._listed_row, mod._reenroll_identity
+    mod._listed_row = identity_changes_after_the_list
+    gw.reads.clear()
+    held = mod._owner_private_send_hold(DM_A)
+    mod._listed_row, mod._reenroll_identity = real_listed, real_identity
+    check("agent changed during the check" in str(held) and gw.reads.count("members") == 0,
+          f"j) on the card path too, named as the reason and with no members read: {held}")
+
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    asked, real_req = [], mod._req
+
+    def records(method, path, payload=None, **kw):
+        asked.append((path, (payload or {}).get("op"), kw.get("timeout"), kw.get("deadline")))
+        return real_req(method, path, payload, **kw)
+    mod._req = records
+    began = mod.time.monotonic()
+    mod._owner_private_send_hold(DM_A)
+    mod._req = real_req
+    bounded = [(p, t, d - began) for p, op, t, d in asked if d is not None and (p == "/v1/agents" or op == "members")]
+    check(sorted((p, t) for p, t, _ in bounded) == [("/v1/agents", 10.0), ("/v1/room", 5.0)]
+          and all(t <= left < t + 1 for _, t, left in bounded),
+          f"j) each read of a check has a deadline for the whole request, not only per socket read: {asked}")
+
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    from ag2_sparrow.hitl import manager as hm, schema as hs
+    cards = hm.HitlManager(hm.HitlStore(hm.default_store(ws)))
+    for n in range(3):
+        cards.create(hs.HumanRequirement(kind="decision", runtime="claude", message=f"Question {n}?", guard=f"q{n}"))
+    check(len(cards.store.all()) == 3, "l) premise: three cards wait")
+    mod._hitl_owner()  # known before the list stops answering
+    real_registry, calls = mod._registry_row, []
+
+    def no_answer(identity, timeout=None):
+        calls.append(timeout)
+        raise TimeoutError("timed out")
+    mod._registry_row = no_answer
+    mod._outbound_cycle(set(), {})
+    check(len(calls) == 1 and gw.posts == [], f"l) three cards, one unanswered list read in a pass: {calls}")
+    mod._hold_backoff_reset()
+    mod._outbound_cycle(set(), {})
+    check(len(calls) == 2, f"l) the next pass asks again: {calls}")
+    mod._registry_row = real_registry
+    mod._hold_backoff_reset()
+    mod._outbound_cycle(set(), {})
+    check(len(gw.posts) == 3, f"l) and once the list answers all three are posted: {len(gw.posts)}")
+
+    for label, knows_owner in (("l) a message whose check got no answer", True),
+                               ("l) a message whose owner is not known yet", False)):
+        gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+        name = "proactive-plain-8.txt"
+        (ws / "results" / name).write_text("[dm-only]\nfor the owner\n", encoding="utf-8")
+        if knows_owner:
+            mod._hitl_owner()
+        mod._registry_row = no_answer
+        mod._outbound_cycle(set(), {})
+        entry = mod._HOLD_BACKOFF.get(name) or (None,)
+        holds = (ws / "state" / "owner-private-holds.json").read_text()
+        check(gw.posts == [] and entry[0] == mod.UNREAD_RECHECK_FIRST_S,
+              f"{label} is checked again as soon as a card: {entry[0]}")
+        check("owner could not be read from the agent list (no answer in 10 s)" in holds,
+              f"{label} names what was not read: {holds}")
 
     print("i) a held message is not asked about again without a pause")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
@@ -466,8 +554,8 @@ def main() -> int:
         clock[0] += 0.1
         mod._post_proactive()
     in_20s = (gw.reads.count("/v1/agents"), gw.reads.count("members"))
-    check(gw.posts == [] and plain.exists() and in_20s[0] <= 3 and in_20s[1] <= 2,
-          f"i) one held message costs at most 3 registry and 2 members reads in 20 s of passes: {in_20s}")
+    check(gw.posts == [] and plain.exists() and in_20s[0] <= 5 and in_20s[1] <= 4,
+          f"i) one held message costs at most 5 registry and 4 members reads in 20 s of passes (checks at 0, 2, 6, 14 s): {in_20s}")
     gw.reads.clear()
     for _ in range(36000):  # an hour of passes
         clock[0] += 0.1
@@ -491,8 +579,8 @@ def main() -> int:
     for _ in range(50):
         clock[0] += 0.1
         mod._post_proactive()
-    check(gw.reads.count("members") == 1 and gw.posts[1:] == [],
-          f"i) after a restart it is checked once and then waits again: {gw.reads.count('members')}")
+    check(gw.reads.count("members") == 2 and gw.posts[1:] == [],
+          f"i) after a restart it is checked at once, again after 2 s, and then waits: {gw.reads.count('members')}")
     gw.reads.clear()
     for _ in range(2):  # two whole outbound passes, no card waiting: results, proactive, cards, acks
         clock[0] += 0.1
@@ -515,6 +603,71 @@ def main() -> int:
                if r.get("status") == "PARKED"]
     check(mod._ROUTING["owner_dm"] == DM_A2 and reasons == ["destination-changed"] and len(gw.posts) == 1,
           f"i) a changed owner DM reading makes a held message due at once: it is looked at and set aside, not re-routed ({reasons})")
+
+    print("k) a card whose DM check got no answer is checked again soon, and the log says it was held")
+    from hitl.cards import create_choice, manager_for
+
+    def carded(fault=None):
+        gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+        clock, lines = [1000.0], []
+        mod._hold_clock = lambda: clock[0]
+        mod._log = lambda line, *_a, **_k: lines.append(line)
+        card = create_choice("May I tidy up?", [("no", "No", "reject_once"), ("yes", "Yes", "allow_once")], "tidy-1",
+                             {"session": "s", "source": "t"}, runtime="claude", title="Tidy", kind="permission",
+                             turn_on_action=False, workspace=ws)
+        if fault:
+            fault(gw)
+        gw.reads.clear()
+
+        def drive(seconds):
+            """The seconds, from now, at which the members were read, over one pass a second."""
+            at = []
+            for i in range(seconds):
+                n = gw.reads.count("members")
+                try:
+                    mod._project_hitl(lines.append)
+                except OSError:
+                    lines.append("raised")
+                at += [i] * (gw.reads.count("members") - n)
+                clock[0] += 1.0
+            return at
+        return gw, mod, lines, drive, lambda: manager_for(ws).store.projection(card.id)
+
+    def unread(gw):
+        gw.raw[DM_A] = OSError("members read timed out")
+    gw, mod, lines, drive, shown = carded(unread)
+    at = drive(130)
+    check(at == [0, 2, 6, 14, 30, 62, 126] and gw.posts == [],
+          f"k) unread members: read again after 2, 4, 8, 16, 32 and 64 s, and nothing is posted: {at}")
+    held = [x for x in lines if "held, not posted" in x]
+    check(len(held) == len(at) and all("the check took" in x and "OSError" in x for x in held),
+          f"k) each check logs how long it took and why it got no answer: {held[:1]}")
+    check(not [x for x in lines if "refused" in x or x == "raised"], "k) and none of it is called a refusal")
+    gw.raw.pop(DM_A)
+    drive(130)
+    check(gw.rooms() == [DM_A] and shown().get("revision") == 1, f"k) once the members can be read it is posted once: {gw.rooms()}")
+
+    gw, mod, lines, drive, shown = carded(unread)
+    drive(1); gw.raw.pop(DM_A); drive(2)
+    check(gw.rooms() == [DM_A], f"k) one failed check costs the card about two seconds: {gw.rooms()}")
+
+    def guest(gw):
+        gw.members[DM_A].append(GUEST)
+    gw, mod, lines, drive, shown = carded(guest)
+    at = drive(100)
+    check(len(at) <= 2 and gw.posts == [] and not [x for x in lines if "the check took" in x],
+          f"k) somebody else in the DM is an answer, not a failed check: no quick checks, nothing posted: {at}")
+
+    gw, mod, lines, drive, shown = carded(lambda gw: gw.members.update({DM_A: [AGENT_A]}))
+    at = drive(100)
+    check(at == [0, 30, 90] and gw.posts == [], f"k) so is a list without the owner: 30 s, then slower, nothing posted: {at}")
+
+    gw, mod, lines, drive, shown = carded(lambda gw: gw.upgraded.update({DM_A: ""}))
+    real = mod._post_room_op
+    mod._post_room_op = lambda payload: (_ for _ in ()).throw(OSError("connection reset"))
+    drive(1)
+    check([x for x in lines if "projection refused" in x] and "raised" in lines and mod._HITL_BACKOFF["delay"] == 1.0,
+          "k) control: a send that did fail is still called refused and backs off")
 
     if owner_notice is None:
         print("g) skipped: this tree has no owner-private notice path")
