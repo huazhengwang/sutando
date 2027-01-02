@@ -26,7 +26,7 @@ ALIVE="$WS/state/cores/$HOST.alive"
 STATUS="$WS/state/core-status.json"
 STALE_S=90                                     # matches core_heartbeat's documented liveness threshold
 STATUS_TTL_S="${GR_STATUS_TTL_S:-900}"         # "running" older than this = wedged, not busy (test override)
-STATUS_REREADS="${GR_STATUS_REREADS:-5}"       # empty-read retries before treating the status as absent
+STATUS_REREADS="${GR_STATUS_REREADS:-5}"       # reads of an empty or missing status before it counts as absent
 POLL_S="${GR_POLL_S:-2}"                       # test override
 
 # The app pipes stdout only into itself, so a kill-without-relaunch left no
@@ -176,9 +176,8 @@ alive_age() {
 
 # Busy = core-status.json claims "running" AND its self-reported ts is fresh.
 busy() {
-  [ -f "$STATUS" ] || return 1
-  # Every writer is a `>` truncate-then-write, so a read can land on an EMPTY
-  # file. Empty is unknown, not idle — re-read instead of authorising the kill.
+  # A read can land while the file is being rewritten: it is EMPTY, or on Windows
+  # missing. Both are unknown, not idle: re-read instead of authorising the kill.
   local raw="" i=0
   while :; do
     raw="$(cat "$STATUS" 2>/dev/null || true)"

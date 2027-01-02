@@ -575,6 +575,24 @@ grep -q "would exec" "$TMP/ws18.out" \
   && say ok "absent status = nothing running = proceed" \
   || say FAIL "absent status now blocks the restart — the empty-read fix over-reached"
 
+echo "18b. a core-status.json that is missing for a moment is re-read, as an empty one is"
+# The gate's own busy(), with a sleep that stands for the writer: its first wait puts the file there.
+busy18b() { (
+  STATUS="$TMP/status18b.json"; STATUS_REREADS=5; STATUS_TTL_S=900; waits=0
+  rm -f "$STATUS"; [ "$1" != empty ] || : > "$STATUS"
+  sleep() { waits=$((waits + 1)); [ "$2" = never ] || printf '{"status":"running","ts":%s}\n' "$(date +%s)" > "$STATUS"; }
+  eval "$(sed -n '/^busy() {/,/^}/p' "$GR" | sed "s/sleep 0.05/sleep 0.05 $2/")"
+  if busy; then echo "busy $waits"; else echo "idle $waits"; fi
+); }
+for how in empty missing; do
+  got="$(busy18b "$how" soon)"
+  [ "$got" = "busy 1" ] && say ok "$how, then running: busy after one more read" \
+    || say FAIL "$how, then running: expected 'busy 1', got '$got'"
+done
+got="$(busy18b missing never)"
+[ "$got" = "idle 4" ] && say ok "still missing after 5 reads: not busy" \
+  || say FAIL "still missing: expected 'idle 4', got '$got'"
+
 echo "19. the phase stream is PERSISTED to logs/graceful-restart.log (the app pipes stdout only into itself)"
 WS19="$TMP/ws19"; mkws "$WS19"
 out="$(GR_WS="$WS19" GR_SYNC_CMD="true" GR_POLL_S=1 bash "$GR" --dry-run 2>&1)"
