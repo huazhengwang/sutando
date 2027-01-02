@@ -29,7 +29,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "skills/worker-pool/scripts"))
 sys.path.insert(0, str(REPO / "tests"))
 
-from _helpers.worker_runtime import ANY, needs_claude_code  # noqa: E402
+from _helpers.worker_runtime import ANY, needs_claude_code, runs_bash  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import spawn_worker as sw  # noqa: E402
@@ -52,9 +52,9 @@ class FakeTmux:
         cp = self._sp.CompletedProcess
         self.calls.append(argv)
         self.envs.append(dict(kw.get("env") or {}))
-        if argv[0] == "bash" and argv[1].endswith("sutando-config.sh"):
+        if runs_bash(argv) and argv[1].endswith("sutando-config.sh"):
             return cp(argv, 0, self.runtime + "\n", "")
-        if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+        if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
             self.existing.add((kw.get("env") or {}).get("SUTANDO_TMUX_SESSION", ""))
             return cp(argv, 0, "Started detached.", "")
         sub = argv[3] if len(argv) > 3 else ""
@@ -66,7 +66,7 @@ class FakeTmux:
 
     def launches(self):
         return [e for a, e in zip(self.calls, self.envs)
-                if a[0] == "bash" and a[1].endswith("launch-worker-session.sh")]
+                if runs_bash(a) and a[1].endswith("launch-worker-session.sh")]
 
 
 def _spawned(ws, repo, runner, label="alpha"):
@@ -178,7 +178,7 @@ class ResumeRuntimeSelection(HermeticSpawnTest):
         class Retained(FakeTmux):
             def __call__(self, argv, **kw):
                 out = super().__call__(argv, **kw)
-                if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+                if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
                     return self._sp.CompletedProcess(argv, 1, "", "not ready in time")
                 return out
         with mock.patch.object(clh, "account_fingerprint", side_effect=["acct-old", "acct-new"]), \
@@ -433,7 +433,7 @@ class FailingLauncher(FakeTmux):
         self.fail_from, self.launched = fail_from, 0
 
     def __call__(self, argv, **kw):
-        if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+        if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
             self.launched += 1
             if self.launched >= self.fail_from:
                 self.calls.append(argv)

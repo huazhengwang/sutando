@@ -27,7 +27,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "skills/worker-pool/scripts"))
 sys.path.insert(0, str(REPO / "tests"))
 
-from _helpers.worker_runtime import ANY, needs_claude_code  # noqa: E402
+from _helpers.worker_runtime import ANY, needs_claude_code, runs_bash  # noqa: E402
 
 import spawn_worker as sw  # noqa: E402
 import worker_identity as wi  # noqa: E402
@@ -56,9 +56,9 @@ class FakeTmux:
                     label = plistlib.load(fh)["Label"]
                 self.loaded.add(f"gui/{os.getuid()}/{label}")
             return subprocess.CompletedProcess(argv, 0, "", "")
-        if argv[0] == "bash" and argv[1].endswith("sutando-config.sh"):
+        if runs_bash(argv) and argv[1].endswith("sutando-config.sh"):
             return subprocess.CompletedProcess(argv, 0, self.runtime + "\n", "")
-        if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+        if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
             if self.fail_on == "launcher":
                 return subprocess.CompletedProcess(argv, 1, "", "did not come up within ~5s")
             self.existing.add((kw.get("env") or {}).get("SUTANDO_TMUX_SESSION", ""))
@@ -75,7 +75,7 @@ class FakeTmux:
 
     def launches(self):
         return [e for a, e in zip(self.calls, self.envs)
-                if a[0] == "bash" and a[1].endswith("launch-worker-session.sh")]
+                if runs_bash(a) and a[1].endswith("launch-worker-session.sh")]
 
 class FakeTmuxUnsureAfterLaunch(FakeTmux):
     """Answers "absent" before the launch and "cannot tell" after it — a tmux
@@ -91,7 +91,7 @@ class FakeTmuxUnsureAfterLaunch(FakeTmux):
             if self.launched:
                 return subprocess.CompletedProcess(argv, 1, "", "error connecting to server")
             return subprocess.CompletedProcess(argv, 1, "", "can't find session: x")
-        if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+        if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
             self.launched = True
             self.calls.append(argv); self.envs.append(dict(kw.get("env") or {}))
             return subprocess.CompletedProcess(argv, 1, "", "did not come up within ~5s")
@@ -115,7 +115,7 @@ class FakeTmuxSlowStart(FakeTmux):
     cannot distinguish rollback-is-safe from rollback-destroys-a-live-worker.
     """
     def __call__(self, argv, **kw):
-        if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+        if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
             self.calls.append(argv)
             self.envs.append(dict(kw.get("env") or {}))
             self.existing.add((kw.get("env") or {}).get("SUTANDO_TMUX_SESSION", ""))
@@ -193,7 +193,7 @@ class TestRefusals(Base):
         self.assertFalse(wi.worker_dir(self.ws, probe["worker_id"]).exists())
         self.assertFalse(wi.current_path(self.ws, probe["worker_id"]).exists())
         self.assertFalse(Path(probe["delivery_dir"]).exists())
-        self.assertFalse(any(a[0] == "bash" and a[1].endswith("launch-worker-session.sh") for a in t.calls))
+        self.assertFalse(any(runs_bash(a) and a[1].endswith("launch-worker-session.sh") for a in t.calls))
 
     def test_a_launcher_failure_surfaces_rather_than_half_creating(self):
         with self.assertRaises(sw.SpawnRefused) as e:
@@ -323,7 +323,7 @@ class TestSpawn(Base):
 
         class LosesTheName(FakeTmux):
             def __call__(self, argv, **kw):
-                if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+                if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
                     self.calls.append(argv); self.envs.append(dict(kw.get("env") or {}))
                     self.existing.add(kw["env"]["SUTANDO_TMUX_SESSION"])
                     return subprocess.CompletedProcess(argv, sw.LAUNCH_LOST, "", "another launch holds it")
@@ -343,7 +343,7 @@ class TestSpawn(Base):
     def test_a_lost_code_with_no_session_is_an_ordinary_failure(self):
         class LostButNothingThere(FakeTmux):
             def __call__(self, argv, **kw):
-                if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+                if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
                     self.calls.append(argv); self.envs.append(dict(kw.get("env") or {}))
                     return subprocess.CompletedProcess(argv, sw.LAUNCH_LOST, "", "new-session failed")
                 return super().__call__(argv, **kw)
@@ -363,7 +363,7 @@ class TestSpawn(Base):
 
         class CompetesDuringLaunch(FakeTmux):
             def __call__(self, argv, **kw):
-                if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh") and not seen:
+                if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh") and not seen:
                     seen["rows"] = len(wi.incarnations(ws, wid))
                     try:
                         sw.spawn(ws, REPO, runtime="codex", existing_worker_id=wid,
@@ -599,7 +599,7 @@ class TestRuntimeStartFailure(Base):
         t = FakeTmux(runtime="claude")
         got = sw.spawn(self.ws, REPO, runner=t, require_sentinel=False)
         self.assertEqual(got["runtime"], "claude")
-        argv = [c for c in t.calls if c[0] == "bash" and c[1].endswith("launch-worker-session.sh")][0]
+        argv = [c for c in t.calls if runs_bash(c) and c[1].endswith("launch-worker-session.sh")][0]
         self.assertNotIn("--runtime", argv)
 
     def test_a_codex_worker_gets_its_runtime_and_folder_without_claude_session_env(self):
@@ -634,7 +634,7 @@ class TestWorkerIdRecoveryRefusals(Base):
             sw.spawn(self.ws, REPO, runtime="claude", existing_worker_id=wid,
                      runner=runner, require_sentinel=False)
         self.assertFalse(wi.worker_dir(self.ws, wid).exists())
-        self.assertFalse(any(c[0] == "bash" and c[1].endswith("launch-worker-session.sh")
+        self.assertFalse(any(runs_bash(c) and c[1].endswith("launch-worker-session.sh")
                              for c in runner.calls))
 
     def test_codex_recovery_requires_an_identity_record(self):
@@ -645,7 +645,7 @@ class TestWorkerIdRecoveryRefusals(Base):
                      runner=runner, require_sentinel=False)
         self.assertFalse(Path(sw.plan(self.ws, REPO, runtime="codex",
                                       worker_id=wid)["delivery_dir"]).exists())
-        self.assertFalse(any(c[0] == "bash" and c[1].endswith("launch-worker-session.sh")
+        self.assertFalse(any(runs_bash(c) and c[1].endswith("launch-worker-session.sh")
                              for c in runner.calls))
 
     def test_codex_recovery_requires_a_codex_roster_row(self):
@@ -661,7 +661,7 @@ class TestWorkerIdRecoveryRefusals(Base):
                              runner=runner, require_sentinel=False)
                 self.assertEqual(wi.incarnations_path(self.ws, wid).read_bytes(), record)
                 self.assertFalse((self.ws / "deliveries" / wid).exists())
-        self.assertFalse(any(c[0] == "bash" and c[1].endswith("launch-worker-session.sh")
+        self.assertFalse(any(runs_bash(c) and c[1].endswith("launch-worker-session.sh")
                              for c in runner.calls))
 
 
@@ -765,7 +765,7 @@ class TestWorkerIsolation(Base):
         p = sw.plan(self.ws, "/anchor/repo", cwd="/some/other/checkout")
         self.assertEqual(p["cwd"], "/some/other/checkout")
         self.assertEqual(p["launcher_argv"],
-                         ["bash", "/anchor/repo/skills/worker-pool/scripts/launch-worker-session.sh"])
+                         [sw.bash_exe(), "/anchor/repo/skills/worker-pool/scripts/launch-worker-session.sh"])
         self.assertEqual(p["env"]["SUTANDO_CLAUDE_WORKING_DIR"], "/some/other/checkout")
 
     @needs_claude_code
@@ -873,7 +873,7 @@ class FakeTmuxRefusedAfterLaunch(FakeTmux):
             if self.launched:
                 return subprocess.CompletedProcess(argv, 1, "", self.message)
             return subprocess.CompletedProcess(argv, 1, "", "can't find session: x")
-        if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+        if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
             self.launched = True
             self.calls.append(argv); self.envs.append(dict(kw.get("env") or {}))
             return subprocess.CompletedProcess(argv, 1, "", "did not come up within ~5s")

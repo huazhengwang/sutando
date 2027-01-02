@@ -361,6 +361,14 @@ class RecordReader(unittest.TestCase):
                     reader.read_record_state(place / "workers" / worker / "done" / "task-1.flag")
                 self.assertEqual(caught.exception.errno, errno.ELOOP)
 
+    def test_a_name_that_differs_only_in_case_is_another_place(self):
+        for reader, held, place in self.each():
+            path, real = self.record(place, "one"), held._real_path
+            with mock.patch.object(held, "_real_path", lambda handle, asked: real(handle, asked).replace("done", "DONE")), \
+                    self.assertRaises(OSError) as caught:
+                reader.read_record_state(path)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+
     def swapped(self, held, swap):
         """`swap` runs right before the record itself is opened."""
         real, done = held._open, []

@@ -317,6 +317,8 @@ class ServerRecordTests(unittest.TestCase):
         self.assertIsNone(self.gone())
         self.running = {4: 2000}
         self.assertIs(self.gone(), True, "a restart of Windows settles it")
+        self.new_run()
+        self.assertIsNone(self.gone(), "that record came before this run")
 
     def test_a_record_a_reader_has_open_is_written_in_the_end(self):
         real, left = worker_server.wi._write, iter([PermissionError("open"), PermissionError("open"), None])

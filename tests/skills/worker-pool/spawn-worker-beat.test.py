@@ -23,7 +23,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "skills/worker-pool/scripts"))
 sys.path.insert(0, str(REPO / "tests"))
 
-from _helpers.worker_runtime import ANY, needs_claude_code  # noqa: E402
+from _helpers.worker_runtime import ANY, needs_claude_code, runs_bash  # noqa: E402
 
 import spawn_worker as sw  # noqa: E402
 
@@ -37,9 +37,9 @@ class FakeTmuxWithPane:
 
     def __call__(self, argv, **kw):
         self.calls.append(argv)
-        if argv[0] == "bash" and argv[1].endswith("sutando-config.sh"):
+        if runs_bash(argv) and argv[1].endswith("sutando-config.sh"):
             return subprocess.CompletedProcess(argv, 0, ANY + "\n", "")
-        if argv[0] == "bash" and argv[1].endswith("start-cli.sh"):
+        if runs_bash(argv) and argv[1].endswith("start-cli.sh"):
             return subprocess.CompletedProcess(argv, 0, "Started detached.", "")
         if argv[0] == "tmux" and "list-panes" in argv:
             out = f"{self.pane_pid}\n" if self.pane_pid is not None else ""

@@ -45,7 +45,8 @@ def _runs(workspace, worker_id: str) -> list:
 
 
 def _save(workspace, worker_id: str, state: str, run=None, **proof) -> None:
-    record = {"state": state, "run": run or (_runs(workspace, worker_id) or [None])[-1], **proof}
+    last = (_runs(workspace, worker_id) or [None])[-1]
+    record = {"state": state, "run": run or last, **({"after": last} if run else {}), **proof}
     for left in reversed(range(6)):
         try:
             return wi._write(_path(workspace, worker_id), record)
@@ -83,8 +84,9 @@ def gone(workspace, worker_id: str) -> "bool | None":
     try:
         record = json.loads(_path(workspace, worker_id).read_text(encoding="utf-8"))
         state, run, runs = record["state"], record["run"], _runs(workspace, worker_id)
-        # A start is recorded before its run is registered, so one cut off in between names a run not listed.
-        cut_off = state == "starting" and isinstance(run, str) and run and run not in runs
+        # A start is recorded before its run is registered, so one cut off in between names the run that was to follow the latest.
+        cut_off = (state == "starting" and isinstance(run, str) and run and run not in runs
+                   and "after" in record and record["after"] == (runs or [None])[-1])
         if not cut_off and (not runs or run != runs[-1]):
             return None
         if state == "started":

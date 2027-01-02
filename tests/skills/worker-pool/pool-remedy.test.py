@@ -27,7 +27,7 @@ REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "skills/worker-pool/scripts"))
 sys.path.insert(0, str(REPO / "tests"))
 
-from _helpers.worker_runtime import ANY, needs_claude_code  # noqa: E402
+from _helpers.worker_runtime import ANY, needs_claude_code, runs_bash  # noqa: E402
 
 import pool_remedy as rem  # noqa: E402
 
@@ -58,13 +58,13 @@ class FakeTmux:
                     label = plistlib.load(fh)["Label"]
                 self.loaded.add(f"gui/{os.getuid()}/{label}")
             return cp(argv, 0, "", "")
-        if argv[0] == "bash" and argv[1].endswith("sutando-config.sh"):
+        if runs_bash(argv) and argv[1].endswith("sutando-config.sh"):
             return cp(argv, 0, self.runtime + "\n", "")
         if len(argv) > 2 and argv[2] == "watcher-sentinel":
             # The spawner's per-instance-sentinel safety check stays ON in the code
             # under test, so the fake answers it: one path per instance identity.
             return cp(argv, 0, "sentinel-" + (kw.get("env") or {})["SUTANDO_INSTANCE_ID"], "")
-        if argv[0] == "bash" and argv[1].endswith("launch-worker-session.sh"):
+        if runs_bash(argv) and argv[1].endswith("launch-worker-session.sh"):
             if self.launcher_fails:
                 return cp(argv, 1, "", "claude: not logged in")
             self.live.add((kw.get("env") or {}).get("SUTANDO_TMUX_SESSION", ""))
@@ -77,7 +77,7 @@ class FakeTmux:
 
     def launches(self):
         return [(a, e) for a, e in zip(self.calls, self.envs)
-                if a[0] == "bash" and a[1].endswith("launch-worker-session.sh")]
+                if runs_bash(a) and a[1].endswith("launch-worker-session.sh")]
 
     def probes(self):
         return [a for a in self.calls if len(a) > 3 and a[3] == "has-session"]
@@ -589,7 +589,7 @@ class WhatItRefusesToTouch(Base):
         self.assertIn("absent from the readable roster", rearmed["why"])
         self.assertEqual(wi.incarnations_path(self.ws, self.wid).read_bytes(), before)
         self.assertEqual(len(self.t.launches()), launched)
-        self.assertFalse(any(c[0] == "bash" and c[1].endswith("worker-watcher-supervisor.sh")
+        self.assertFalse(any(runs_bash(c) and c[1].endswith("worker-watcher-supervisor.sh")
                              for c in self.t.calls))
 
     def test_an_unknown_roster_runtime_blocks_recovery_and_supervisor_rearm(self):
@@ -605,7 +605,7 @@ class WhatItRefusesToTouch(Base):
         self.assertIn("unknown worker runtime", rearmed["why"])
         self.assertEqual(wi.incarnations_path(self.ws, self.wid).read_bytes(), before)
         self.assertEqual(len(self.t.launches()), launched)
-        self.assertFalse(any(c[0] == "bash" and c[1].endswith("worker-watcher-supervisor.sh")
+        self.assertFalse(any(runs_bash(c) and c[1].endswith("worker-watcher-supervisor.sh")
                              for c in self.t.calls))
 
     def test_a_paused_worker_is_never_relaunched(self):

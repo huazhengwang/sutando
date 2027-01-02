@@ -163,7 +163,7 @@ def is_own_file(path, above: int = 0) -> bool:
         handle = _open(path, _READ, _SHARE_ALL)
         try:
             regular = not _is_folder(handle, path)
-            if os.path.normcase(_real_path(handle, path)) == os.path.normcase(here + os.sep.join(below)):
+            if _real_path(handle, path) == here + os.sep.join(below):  # exact: a folder can tell case apart
                 return regular
         finally:
             _kernel32().CloseHandle(handle)
