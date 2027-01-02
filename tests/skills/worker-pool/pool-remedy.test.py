@@ -25,6 +25,9 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "skills/worker-pool/scripts"))
+sys.path.insert(0, str(REPO / "tests"))
+
+from _helpers.worker_runtime import ANY, needs_claude_code  # noqa: E402
 
 import pool_remedy as rem  # noqa: E402
 
@@ -36,7 +39,7 @@ class FakeTmux:
     """has-session from a set of live names; the launcher creates the session,
     unless told to fail. Records every argv with its env."""
 
-    def __init__(self, runtime="claude", launcher_fails=False):
+    def __init__(self, runtime=ANY, launcher_fails=False):
         self.calls, self.envs, self.live = [], [], set()
         self.loaded = set()
         self.runtime, self.launcher_fails = runtime, launcher_fails
@@ -99,7 +102,7 @@ class Base(unittest.TestCase):
             self.assertEqual(Path(first["remedy_timer"]["plist"]).parent, self.la)
         self.wid, self.session, self.inbox = (first["worker_id"], first["runtime_session_id"],
                                               first["delivery_dir"])
-        sup.pr.register_worker(self.ws, self.wid, "alpha", runtime="claude")
+        sup.pr.register_worker(self.ws, self.wid, "alpha", runtime=ANY)
         self.t.live.clear()                       # the worker died
         self.launched_before = len(self.t.launches())
 
@@ -239,6 +242,7 @@ class ItResumesTheSameWorker(Base):
         self.assertEqual(env.get("SUTANDO_CLAUDE_RESUME"), self.session,
                          "the runtime was not told to RESUME the recorded conversation")
 
+    @needs_claude_code
     def test_identity_label_and_inbox_are_untouched(self):
         self.recover()
         self.assertEqual([d.name for d in (self.ws / "state/workers").iterdir()], [self.wid],
@@ -551,6 +555,7 @@ class CodexRecovery(unittest.TestCase):
 
 
 class ItLeavesHonestRunRecords(Base):
+    @needs_claude_code
     def test_every_dead_run_is_closed_and_exactly_one_is_open_after(self):
         wi.start_incarnation(self.ws, self.wid, self.session, tmux_socket=SOCK,
                              tmux_session=wi.tmux_session_name(self.wid))   # a second stale run
@@ -618,6 +623,7 @@ class WhatItRefusesToTouch(Base):
         self.assertIsNone(wi.incarnations(self.ws, self.wid)[-1]["ended_at"],
                           "it closed the run of a worker that is alive")
 
+    @needs_claude_code
     def test_a_worker_with_no_recorded_session_cannot_be_resumed(self):
         wi.sessions_path(self.ws, self.wid).write_text(json.dumps({"sessions": []}))
         self.assertEqual(self.recover()["outcome"], rem.NO_SESSION)
@@ -627,7 +633,7 @@ class WhatItRefusesToTouch(Base):
         # tmux exits 3 with a message the shared classifier does not recognise:
         # `session_probe` answers "unknown". The worker MAY be alive.
         wi.start_incarnation(self.ws, self.wid, self.session, tmux_socket=SOCK,
-                             tmux_session=wi.tmux_session_name(self.wid))   # a second open run
+                             tmux_session=wi.tmux_session_name(self.wid), runtime=ANY)   # a second open run
         runs_path = wi.incarnations_path(self.ws, self.wid)
         before = runs_path.read_bytes()
         real = self.t.__call__
@@ -650,6 +656,7 @@ class WhatItRefusesToTouch(Base):
 
 
 class APartialCloseIsBounded(Base):
+    @needs_claude_code
     def test_an_io_failure_mid_close_is_a_recorded_outcome_not_an_exception(self):
         wi.start_incarnation(self.ws, self.wid, self.session, tmux_socket=SOCK,
                              tmux_session=wi.tmux_session_name(self.wid))   # two open runs
@@ -699,7 +706,7 @@ class ApplyingATick(Base):
 
     def test_the_whole_loop_observe_decide_remedy_observe(self):
         pr = sup.pr
-        pr.register_worker(self.ws, self.wid, "alpha")
+        pr.register_worker(self.ws, self.wid, "alpha", runtime=ANY)
         for now in (1000.0, 1030.0, 1060.0, 1095.0):
             tick = sup.tick(self.ws, now, runner=self.t)
         self.assertEqual(tick["decisions"][self.wid], ps.RECOVER)
@@ -829,6 +836,7 @@ class PressedProxyRecovery(Base):
                                          action_id=rem.wc.PROXY_ACTION, guard=req.guard))
         return req.id
 
+    @needs_claude_code
     def test_uncertain_or_wedged_observations_retain_pressed_proxy(self):
         cases = [(None, None, True, "old", True),
                  (ps.PANE_UNKNOWN, "new", True, "old", True),
@@ -851,6 +859,7 @@ class PressedProxyRecovery(Base):
                 self.assertEqual(manager.get(rid).status, "in_progress")
                 manager.expire(rid)
 
+    @needs_claude_code
     def test_healthy_recovery_persists_and_closes_only_once(self):
         for pane, pending in ((ps.PANE_IDLE, False), (ps.PANE_IDLE, True),
                               (ps.PANE_WORKING, True), (ps.PANE_WORKING, False)):
@@ -860,6 +869,7 @@ class PressedProxyRecovery(Base):
                 self.assertEqual(rem.wc.manager_for(self.ws).get(rid).status, "resolved")
                 self.assertEqual(self.sweep(pane, "newer", pending)["cards_closed"], [])
 
+    @needs_claude_code
     def test_ineligible_sweeps_retain_pressed_proxy(self):
         for options in ({"sample_at": 1.0}, {"dry_run": True},
                         {"held": "held"}, {"paused": True}):
@@ -871,6 +881,7 @@ class PressedProxyRecovery(Base):
                 self.assertEqual(manager.get(rid).status, "in_progress")
                 manager.expire(rid)
 
+    @needs_claude_code
     def test_failed_and_empty_capture_retain_pressed_proxy(self):
         real_observe = sup.observe_pane
         for result in (subprocess.CompletedProcess([], 1, "", "failed"),

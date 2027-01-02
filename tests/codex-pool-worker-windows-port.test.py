@@ -17,7 +17,7 @@ from unittest import mock
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ
 isolate_os_environ()
 
-from _helpers.fake_kernel32 import windows_files
+from _helpers.fake_kernel32 import NtOs, windows_files
 
 REPO = Path(os.environ.get("SUTANDO_TEST_REPO", Path(__file__).resolve().parents[1])).resolve()
 SCRIPTS = REPO / "skills/worker-pool/scripts"
@@ -28,6 +28,7 @@ import pool_delivery as pd
 import pool_router
 import spawn_worker
 import tmux_probe
+import worker_identity as wi
 import worker_server
 from delivery import task_dispatch
 from host_bash import bash_exe
@@ -154,6 +155,59 @@ class SessionProbeTests(unittest.TestCase):
         self.assertEqual(self.probe("posix", None), ("unknown", ["has-session"]))
 
 
+class RestartTests(unittest.TestCase):
+    """Starting a Codex worker again: its new run is recorded before anything else says it exists."""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="pool restart "))
+        self.addCleanup(shutil.rmtree, self.ws, True)
+        wi.create_worker(self.ws, runtime="codex", worker_id=SEAT, cwd=str(REPO))
+        for patch in (mock.patch.object(worker_server.windows_process, "creation_usec", lambda pid: (True, self.windows)),
+                      mock.patch.object(spawn_worker, "os", NtOs()), mock.patch.object(pd, "require_supported_drives"),
+                      mock.patch.object(spawn_worker, "ensure_remedy_timer", return_value={}),
+                      mock.patch.object(spawn_worker.pr, "load_roster",
+                                        return_value={"workers": {SEAT: {"runtime": "codex"}}})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.windows, self.launched = 1000, []
+        worker_server.never_started(self.ws, SEAT)
+
+    def record(self):
+        return json.loads(worker_server._path(self.ws, SEAT).read_text(encoding="utf-8"))
+
+    def start(self):
+        def runner(argv, **kw):
+            if "has-session" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "can't find session: " + argv[-1].lstrip("="))
+            if argv[1].endswith("launch-worker-session.sh"):
+                self.launched.append((self.record(), kw["env"]["SUTANDO_WORKER_INCARNATION_ID"]))
+                return subprocess.CompletedProcess(argv, 1, "", "far enough")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return spawn_worker.spawn(self.ws, REPO, runtime="codex", existing_worker_id=SEAT, runner=runner,
+                                  require_sentinel=False)
+
+    def test_the_launcher_finds_a_record_of_its_own_run(self):
+        with self.assertRaisesRegex(spawn_worker.SpawnRetained, "far enough"):
+            self.start()
+        ((record, run),) = self.launched
+        self.assertEqual((record["state"], record["run"]), ("starting", run))
+        self.assertEqual(wi.incarnations(self.ws, SEAT)[-1]["incarnation_id"], run)
+
+    def test_a_start_that_cannot_be_recorded_is_refused(self):
+        with mock.patch.object(worker_server, "_save", side_effect=OSError("disk full")), \
+                self.assertRaisesRegex(spawn_worker.SpawnRefused, "could not be recorded: disk full"):
+            self.start()
+        self.assertEqual((len(wi.incarnations(self.ws, SEAT)), self.launched), (1, []))
+
+    def test_a_start_cut_off_right_after_its_record_is_settled_by_a_restart_of_windows(self):
+        with mock.patch.object(wi, "start_incarnation", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.start()
+        self.assertIsNone(worker_server.gone(self.ws, SEAT))
+        self.windows = 2000
+        self.assertIs(worker_server.gone(self.ws, SEAT), True)
+
+
 class ServerRecordTests(unittest.TestCase):
     """worker_server.py: what is saved about a session's server, and what that proves later."""
 
@@ -165,6 +219,15 @@ class ServerRecordTests(unittest.TestCase):
             (None, None) if self.running is None else (True, self.running[pid]) if pid in self.running else (False, None)))
         answer.start()
         self.addCleanup(answer.stop)
+        wi.worker_dir(self.ws, SEAT).mkdir(parents=True)
+        self.new_run()
+
+    def new_run(self):
+        return wi.start_incarnation(self.ws, SEAT, None, runtime="codex")["incarnation_id"]
+
+    def damage(self, **values):
+        path = worker_server._path(self.ws, SEAT)
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **values}), encoding="utf-8")
 
     def gone(self):
         return worker_server.gone(self.ws, SEAT)
@@ -205,6 +268,55 @@ class ServerRecordTests(unittest.TestCase):
             worker_server._path(self.ws, SEAT).write_text(text, encoding="utf-8")
             self.assertIsNone(self.gone(), text)
         self.assertIsNone(worker_server.gone(self.ws, "No Such Worker"))
+
+    def test_a_damaged_number_or_time_proves_nothing(self):
+        bad = (None, "5000", True, False, 0, -1, 5000.5, [], {})
+        for state, name in (("started", "pid"), ("started", "began"), ("starting", "windows_started")):
+            for value in bad:
+                with self.subTest(state=state, name=name, value=value):
+                    worker_server.starting(self.ws, SEAT)
+                    if state == "started":
+                        worker_server.started(self.ws, SEAT, 70)
+                    self.damage(**{name: value})
+                    for self.running in ({4: 1000, 70: 5000}, {4: 2000, 70: 5000}, {4: 2000}):
+                        self.assertIsNone(self.gone())
+                    self.running = {4: 1000, 70: 5000}
+
+    def test_a_time_windows_reports_is_checked_too(self):
+        worker_server.starting(self.ws, SEAT)
+        worker_server.started(self.ws, SEAT, 70)
+        for now in (None, True, 0, -1, "5001", 5001.5):
+            self.running = {4: now, 70: now}
+            self.assertIsNone(self.gone(), now)
+            self.assertIs(worker_server.started(self.ws, SEAT, 70), False, now)
+            self.assertIsNone(worker_server._windows_started(), now)
+
+    def test_the_record_of_an_earlier_run_proves_nothing_about_a_later_one(self):
+        def ended():
+            worker_server.started(self.ws, SEAT, 71)
+
+        def was_running():
+            worker_server.started(self.ws, SEAT, 70)
+        for record in (ended, was_running, lambda: worker_server.never_started(self.ws, SEAT),
+                       lambda: worker_server.starting(self.ws, SEAT)):
+            record()
+            self.running = {4: 2000}                     # Windows was restarted: all of them have ended
+            self.assertIs(self.gone(), True)
+            self.new_run()
+            self.assertIsNone(self.gone())
+            self.running = {4: 1000, 70: 5000}
+        for run in (None, "", 1, [], "no such run"):
+            worker_server.started(self.ws, SEAT, 71)
+            self.assertIs(self.gone(), True)
+            self.damage(run=run)
+            self.assertIsNone(self.gone(), run)
+
+    def test_a_start_cut_off_before_its_run_was_registered(self):
+        worker_server.started(self.ws, SEAT, 71)
+        worker_server.starting(self.ws, SEAT, "the next run")
+        self.assertIsNone(self.gone())
+        self.running = {4: 2000}
+        self.assertIs(self.gone(), True, "a restart of Windows settles it")
 
     def test_a_record_a_reader_has_open_is_written_in_the_end(self):
         real, left = worker_server.wi._write, iter([PermissionError("open"), PermissionError("open"), None])

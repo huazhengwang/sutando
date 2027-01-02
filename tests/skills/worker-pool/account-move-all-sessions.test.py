@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ
 from _helpers.launch_seat import seat_env
+from _helpers.worker_runtime import needs_claude_code
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -324,6 +325,7 @@ class Pool(unittest.TestCase):
 class Moves(Pool):
     WORKERS = {W1: "claude", W2: "claude"}
 
+    @needs_claude_code
     def test_an_idle_worker_moves_once_into_the_same_conversation(self):
         self.cycle()
         self.assertEqual(self.kills, [], "the same account moves nothing")
@@ -342,6 +344,7 @@ class Moves(Pool):
         self.assertEqual(len(self.spawned), 2, "moved once")
         self.assertIn("on the new account ✓", self.row(W1))
 
+    @needs_claude_code
     def test_the_card_closes_once_the_core_is_on_the_new_account_too(self):
         self.sign_in("B")
         self.cycle()
@@ -352,6 +355,7 @@ class Moves(Pool):
         self.assertTrue(self.card().terminal)
         self.assertIn("The core: on the new account ✓", self.card().message)
 
+    @needs_claude_code
     def test_a_busy_worker_waits_and_moves_after_its_turn_ends(self):
         self.panes[self.session(W1)] = WORKING
         self.sign_in("B")
@@ -368,6 +372,7 @@ class Moves(Pool):
         self.cycle()
         self.assertIn("on the new account ✓", self.row(W1))
 
+    @needs_claude_code
     def test_a_worker_parked_at_its_limit_moves_at_once(self):
         self.panes[self.session(W1)] = MENU
         self.sign_in("B")
@@ -413,6 +418,7 @@ class Moves(Pool):
 
 
 class Background(Pool):
+    @needs_claude_code
     def test_background_work_waits_names_the_reason_and_move_now_moves_it(self):
         self.panes[self.session(W1)] = BACKGROUND
         self.sign_in("B")
@@ -466,6 +472,7 @@ class ReviewFixes(Pool):
         return json.loads(p.read_text()) if p.exists() else {}
 
     # 1. parked is not safe while background work runs
+    @needs_claude_code
     def test_a_parked_seat_with_background_work_waits_behind_move_now(self):
         self.panes[self.session(W1)] = PARKED_SHELL
         self.assertTrue(pam.parked(PARKED_SHELL))
@@ -551,6 +558,7 @@ class ReviewFixes(Pool):
         self.assertIn("Move now was not done: the account changed again.", self.manager.get(first).message)
 
     # 3. the seat's own task watcher
+    @needs_claude_code
     def test_a_seat_whose_watcher_runs_as_a_monitor_moves_by_itself(self):
         self.panes[self.session(W1)] = ONE_MONITOR
         self.watch_mod[self.session(W1)] = "SUTANDO_TASK_WATCH_MOD="
@@ -575,6 +583,7 @@ class ReviewFixes(Pool):
                          "2 shells, 1 monitor")
 
     # 4. a skipped restart is not a restart
+    @needs_claude_code
     def test_a_skipped_restart_shows_the_wait_again_and_is_not_a_spent_try(self):
         self.sign_in("B")
 
@@ -593,6 +602,7 @@ class ReviewFixes(Pool):
         self.assertEqual(self.spawned, [(W1, "s-" + W1[:4])], "moved once its turn ended")
 
     # 5. an owner's press is never throttled by the automatic spacing
+    @needs_claude_code
     def test_a_press_soon_after_an_automatic_try_is_carried_out(self):
         self.panes[self.session(W1)] = BACKGROUND
         self.sign_in("B")
@@ -619,6 +629,7 @@ class Untouched(Pool):
         self.alive.discard(self.session(W3))
         self.start_run(W3, "s-" + W3[:4])
 
+    @needs_claude_code
     def test_codex_and_own_folder_workers_are_never_restarted(self):
         self.sign_in("B")
         self.cycle()
@@ -1052,6 +1063,7 @@ class Adoption(Pool):
         self.project()
         self.assertEqual(self.sent, [], "nothing is posted")
 
+    @needs_claude_code
     def test_with_a_stored_signin_file_it_falls_back_to_restarting(self):
         (self.cfg / ".credentials.json").write_text("{}")
         self.panes[self.session(W2)] = BANNER

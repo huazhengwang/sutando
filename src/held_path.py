@@ -12,7 +12,7 @@ import functools
 import os
 import time
 
-_LIST_FOLDER, _ATTRIBUTES_ONLY, _READ_WRITE = 0x1, 0x80, 0xC0000000
+_LIST_FOLDER, _ATTRIBUTES_ONLY, _READ, _READ_WRITE = 0x1, 0x80, 0x80000000, 0xC0000000
 _SHARE_NO_DELETE, _SHARE_ALL = 0x3, 0x7
 _OPEN_EXISTING, _OPEN_ALWAYS = 3, 4
 _FOLDERS_TOO, _THE_LINK_ITSELF = 0x02000000, 0x00200000
@@ -146,6 +146,28 @@ def lock_file(path) -> Held:
     except BaseException:
         _kernel32().CloseHandle(handle)
         raise
+
+
+def is_own_file(path, above: int = 0) -> bool:
+    """Whether a regular file is at `path`, judged on one open that follows no link. OSError (ELOOP) for a
+    link there, or in the `above` folders over it: those must lead to the very file opened. Holds nothing."""
+    path = os.path.abspath(path)
+    names = path.split(os.sep)
+    root, below = os.sep.join(names[:-1 - above]) + os.sep, [""] + names[-1 - above:]
+    for _ in range(3):  # a file replaced while it was open has no name to compare
+        base = _open(root, _ATTRIBUTES_ONLY, _SHARE_ALL, flags=_FOLDERS_TOO)
+        try:
+            here = _real_path(base, root).rstrip("\\/")
+        finally:
+            _kernel32().CloseHandle(base)
+        handle = _open(path, _READ, _SHARE_ALL)
+        try:
+            regular = not _is_folder(handle, path)
+            if os.path.normcase(_real_path(handle, path)) == os.path.normcase(here + os.sep.join(below)):
+                return regular
+        finally:
+            _kernel32().CloseHandle(handle)
+    raise OSError(errno.ELOOP, "a folder above it is a link to another place", path)
 
 
 def require_supported(path) -> None:

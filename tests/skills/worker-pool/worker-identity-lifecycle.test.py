@@ -25,6 +25,8 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
+from _helpers.worker_runtime import ANY
+
 import contextlib
 import importlib.util
 import io
@@ -77,11 +79,11 @@ class Base(D.Base):
         def fake_spawn(workspace, repo, **kw):
             wid = f"{len(self.made) + 1:032x}"
             self.made.append(wid)
-            return {"worker_id": wid, "label": kw.get("label") or wid, "runtime": "claude",
+            return {"worker_id": wid, "label": kw.get("label") or wid, "runtime": ANY,
                     "cwd": str(repo), "delivery_dir": str(Path(workspace) / "deliveries" / wid),
                     "tmux": {"socket": "/tmp/s.sock", "session_name": f"w-{wid}"}}
         for name, value in (("spawn", fake_spawn), ("per_instance_sentinel_supported", lambda repo: True),
-                            ("core_runtime", lambda repo, runner=None: "claude")):
+                            ("core_runtime", lambda repo, runner=None: ANY)):
             p = unittest.mock.patch.object(sw, name, value)
             p.start()
             self.addCleanup(p.stop)

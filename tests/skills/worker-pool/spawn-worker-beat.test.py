@@ -21,6 +21,9 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "skills/worker-pool/scripts"))
+sys.path.insert(0, str(REPO / "tests"))
+
+from _helpers.worker_runtime import ANY, needs_claude_code  # noqa: E402
 
 import spawn_worker as sw  # noqa: E402
 
@@ -35,7 +38,7 @@ class FakeTmuxWithPane:
     def __call__(self, argv, **kw):
         self.calls.append(argv)
         if argv[0] == "bash" and argv[1].endswith("sutando-config.sh"):
-            return subprocess.CompletedProcess(argv, 0, "claude\n", "")
+            return subprocess.CompletedProcess(argv, 0, ANY + "\n", "")
         if argv[0] == "bash" and argv[1].endswith("start-cli.sh"):
             return subprocess.CompletedProcess(argv, 0, "Started detached.", "")
         if argv[0] == "tmux" and "list-panes" in argv:
@@ -183,6 +186,7 @@ class TestSpawnStartsTheBeat(Base):
         self.assertTrue(got["started"])
         self.assertFalse(got["beat_started"])
 
+    @needs_claude_code
     def test_a_resume_also_starts_a_fresh_beat(self):
         """The old beat, if any, already exited on its own once its watched
         (now-dead) pid disappeared — a resume just needs a new one for the

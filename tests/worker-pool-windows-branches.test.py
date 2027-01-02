@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 isolate_os_environ()
-from _helpers.fake_kernel32 import windows_files  # noqa: E402
+from _helpers.fake_kernel32 import NtOs, windows_files  # noqa: E402
 
 import contextlib, ctypes, errno, importlib.util, io, os, shutil, subprocess  # noqa: E401, E402
 import tempfile, time, types, unittest  # noqa: E401, E402
@@ -27,20 +27,6 @@ W = "w1"
 HELD_KERNEL32, HELD_ERROR = pd.held_path._kernel32, pd.held_path._error
 WITH_LOCKS = ("pool_account_move", "pool_advertise", "pool_delivery", "pool_manage", "pool_pr_route", "pool_remedy",
               "pool_room_handoff", "pool_roster", "pool_router", "pool_sessions", "spawn_worker", "worker_identity")
-
-
-class NtOs:
-    """`os` as Windows spells it; everything not named here is the host's."""
-    name = "nt"
-    supports_fd = frozenset()
-
-    def __init__(self, without=()):
-        self.without = without
-
-    def __getattr__(self, key):
-        if key in self.without:
-            raise AttributeError(key)
-        return getattr(os, key)
 
 
 def without_fcntl(name: str):
@@ -312,8 +298,115 @@ class StoreByPath(unittest.TestCase):
         self.assertEqual((b.read_text(), a.exists()), ("new", False))
 
     def test_a_record_that_is_no_file_is_malformed(self):
-        with mock.patch.object(pool_record, "os", NtOs(without=("O_NOFOLLOW",))):
-            self.assertIs(pool_record.read_record_state(self.ws), pool_record.RecordState.MALFORMED)
+        with mock.patch.object(pool_record, "os", NtOs(without=("O_NOFOLLOW",))), windows_files():
+            folder = self.ws / "one" / "done" / "task-1.flag"
+            folder.mkdir(parents=True)
+            self.assertIs(pool_record.read_record_state(folder), pool_record.RecordState.MALFORMED)
+
+
+class RecordReader(unittest.TestCase):
+    """`pool_record` on Windows, in the skill and in the copy the sparrow package has."""
+
+    def setUp(self):
+        self.ws = Path(tempfile.mkdtemp(prefix="pool records "))
+        self.addCleanup(shutil.rmtree, self.ws, True)
+        package = types.ModuleType("record_copy")
+        package.__path__ = [str(REPO / "packages" / "ag2-sparrow" / "ag2_sparrow")]
+        with mock.patch.dict(sys.modules, record_copy=package):
+            copy = importlib.import_module("record_copy.pool_record")
+            copy_held = importlib.import_module("record_copy.held_path")
+            self.readers = [(pool_record, pd.held_path), (copy, copy_held)]
+        for name, module in (("record_copy", package), ("record_copy.held_path", copy_held)):
+            patch = mock.patch.dict(sys.modules, {name: module})
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def record(self, where, worker):
+        path = where / "workers" / worker / "done" / "task-1.flag"
+        path.parent.mkdir(parents=True)
+        path.write_text("")
+        return path
+
+    def link(self, at, to):
+        if os.name != "nt":
+            at.symlink_to(to, target_is_directory=True)
+        else:
+            import _winapi
+            _winapi.CreateJunction(str(to), str(at))
+
+    def each(self):
+        for reader, held in self.readers:
+            with self.subTest(reader=reader.__name__), windows_files(held), \
+                    mock.patch.object(reader, "os", NtOs(without=("O_NOFOLLOW",))), \
+                    tempfile.TemporaryDirectory(dir=self.ws) as place:
+                yield reader, held, Path(place)
+
+    def test_a_record_is_a_file_of_its_own(self):
+        for reader, _held, place in self.each():
+            path, state = self.record(place, "one"), reader.RecordState
+            self.assertIs(reader.read_record_state(path), state.PRESENT)
+            self.assertIs(reader.read_record_state(path.with_name("task-2.flag")), state.ABSENT)
+            self.assertIs(reader.read_record_state(place / "workers" / "two" / "done" / "task-1.flag"), state.ABSENT)
+            self.link(place / "elsewhere", place / "workers")       # the workspace itself may be behind one
+            self.assertIs(reader.read_record_state(place / "elsewhere" / "one" / "done" / "task-1.flag"), state.PRESENT)
+
+    def test_a_workers_folder_or_done_that_is_a_link_credits_nobody(self):
+        for reader, _held, place in self.each():
+            self.record(place, "one")
+            self.link(place / "workers" / "two", place / "workers" / "one")
+            (place / "workers" / "three").mkdir()
+            self.link(place / "workers" / "three" / "done", place / "workers" / "one" / "done")
+            for worker in ("two", "three"):
+                with self.assertRaises(OSError) as caught:
+                    reader.read_record_state(place / "workers" / worker / "done" / "task-1.flag")
+                self.assertEqual(caught.exception.errno, errno.ELOOP)
+
+    def swapped(self, held, swap):
+        """`swap` runs right before the record itself is opened."""
+        real, done = held._open, []
+
+        def opened(path, access, *rest, **kw):
+            if access == held._READ and not done:
+                done.append(swap())
+            return real(path, access, *rest, **kw)
+        return mock.patch.object(held, "_open", opened)
+
+    def test_a_folder_swapped_for_a_link_before_the_open(self):
+        for reader, held, place in self.each():
+            self.record(place, "one")
+            path = self.record(place, "two")
+
+            def swap():
+                path.parents[1].rename(place / "moved")
+                self.link(path.parents[1], place / "workers" / "one")
+            with self.swapped(held, swap), self.assertRaises(OSError) as caught:
+                reader.read_record_state(path)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+
+    def test_a_record_swapped_for_a_link_before_the_open(self):
+        for reader, held, place in self.each():
+            others, path = self.record(place, "one"), self.record(place, "two")
+
+            def swap():
+                path.unlink()
+                try:
+                    path.symlink_to(others)
+                except OSError:
+                    self.skipTest("no right to make a symlink here")
+            with self.swapped(held, swap), self.assertRaises(OSError) as caught:
+                reader.read_record_state(path)
+            self.assertEqual(caught.exception.errno, errno.ELOOP)
+
+    def test_a_record_replaced_while_it_was_open_is_read_again(self):
+        for reader, held, place in self.each():
+            path, real, lost = self.record(place, "one"), held._real_path, ["a file that is gone"]
+
+            def name(handle, asked):
+                said = real(handle, asked)
+                return lost.pop() if lost and said.endswith("task-1.flag") else said
+            with mock.patch.object(held, "_real_path", name):
+                self.assertIs(reader.read_record_state(path), reader.RecordState.PRESENT)
+            self.assertEqual(lost, [])
 
 
 class Processes(unittest.TestCase):

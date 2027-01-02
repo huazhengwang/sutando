@@ -622,7 +622,13 @@ def spawn(workspace, repo, *, runtime=None, cwd: str = "",
                                f"({detail}); refusing rather than minting a worker over one")
         run = None
         if existing_worker_id:
-            run = wi.start_incarnation(workspace, worker_id, None,
+            run_id = wi.new_incarnation_id()
+            if os.name == "nt":  # first, so no earlier run's record can speak for this one
+                try:
+                    worker_server.starting(workspace, worker_id, run_id)
+                except OSError as e:
+                    raise SpawnRefused(f"the start of worker {worker_id} could not be recorded: {e}")
+            run = wi.start_incarnation(workspace, worker_id, None, run_id,
                                        tmux_socket=socket, tmux_session=name,
                                        runtime="codex", cwd=str(cwd or repo))
             rec = {"worker_id": worker_id}

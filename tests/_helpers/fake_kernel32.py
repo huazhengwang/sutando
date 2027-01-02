@@ -10,6 +10,20 @@ import types
 from unittest import mock
 
 
+class NtOs:
+    """`os` as Windows spells it; everything not named here is the host's."""
+    name = "nt"
+    supports_fd = frozenset()
+
+    def __init__(self, without=()):
+        self.without = without
+
+    def __getattr__(self, key):
+        if key in self.without:
+            raise AttributeError(key)
+        return getattr(os, key)
+
+
 class Kernel32:
     """`kernel32` over ordinary files: a handle is a number, and what was opened is remembered."""
 
@@ -33,11 +47,15 @@ class Kernel32:
             seen = os.lstat(path) if flags & 0x00200000 else os.stat(path)
             if stat.S_ISDIR(seen.st_mode) and not flags & 0x02000000:
                 raise IsADirectoryError(errno.EISDIR, "a folder", path)
+            if access == 0x80000000 and not os.access(path, os.R_OK):
+                raise PermissionError(errno.EACCES, "no right to read", path)
             fd = os.open(path, os.O_RDWR) if access == 0xC0000000 else None
+            folder, name = os.path.split(path.rstrip("/"))
+            real = os.path.join(os.path.realpath(folder), name) if flags & 0x00200000 else os.path.realpath(path)
         except OSError as e:
             return self.fail(e)
         self.last += 1
-        self.open[self.last] = (path, seen, fd)
+        self.open[self.last] = (path, seen, fd, real)
         return self.last
 
     def CloseHandle(self, handle):
@@ -56,7 +74,7 @@ class Kernel32:
         return 1
 
     def GetFinalPathNameByHandleW(self, handle, text, _size, _flags):
-        text.value = self.root + os.path.realpath(self.open[handle][0])
+        text.value = self.root + self.open[handle][3]
         return len(text.value)
 
     def GetVolumeInformationByHandleW(self, _handle, _n, _ns, _serial, _max, _flags, name, _size):
@@ -65,12 +83,13 @@ class Kernel32:
 
 
 @contextlib.contextmanager
-def windows_files(**kw):
-    """`held_path` on a stand-in kernel; yields it. On Windows the real one answers and None is yielded."""
+def windows_files(module=None, **kw):
+    """`held_path` (or a copy of it) on a stand-in kernel; yields it. On Windows the real one answers and None is yielded."""
     if os.name == "nt" and not kw:
         yield None
         return
     import held_path
+    held_path = module or held_path
     k32 = Kernel32(**kw)
 
     def descriptor(handle, _flags):

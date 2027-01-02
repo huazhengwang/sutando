@@ -25,6 +25,9 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "skills/worker-pool/scripts"))
+sys.path.insert(0, str(REPO / "tests"))
+
+from _helpers.worker_runtime import ANY, needs_claude_code  # noqa: E402
 
 import spawn_worker as sw  # noqa: E402
 import worker_identity as wi  # noqa: E402
@@ -35,7 +38,7 @@ class FakeTmux:
 
     The worker's own launcher is faked as well: like the real one, it creates
     the session named by SUTANDO_TMUX_SESSION and exits non-zero when it cannot."""
-    def __init__(self, existing=(), fail_on=None, runtime="claude"):
+    def __init__(self, existing=(), fail_on=None, runtime=ANY):
         self.calls, self.existing, self.fail_on = [], set(existing), fail_on
         self.envs, self.runtime = [], runtime
         self.loaded = set()
@@ -243,6 +246,7 @@ class TestAutomaticRemedyTimer(Base):
 
 
 class TestSpawn(Base):
+    @needs_claude_code
     def test_all_four_parts_exist(self):
         t = FakeTmux()
         got = sw.spawn(self.ws, REPO, runner=t, require_sentinel=False)
@@ -254,6 +258,7 @@ class TestSpawn(Base):
         self.assertEqual(len(wi.incarnations(self.ws, w)), 1, "run history")
         self.assertTrue(sw.session_exists(got["tmux"]["session_name"], runner=t), "tmux")
 
+    @needs_claude_code
     def test_the_runtime_is_the_cores_launcher_under_worker_env(self):
         """No bare watcher in the pane: the agent starts its own, as the core
         does, so the session can both receive work and answer it."""
@@ -408,6 +413,7 @@ class TestSpawn(Base):
         inc = wi.incarnations(self.ws, got["worker_id"])[0]
         self.assertEqual(inc["tmux"]["session_name"], got["tmux"]["session_name"])
 
+    @needs_claude_code
     def test_the_launch_record_names_the_run_it_was_written_for(self):
         import core_limit_hold
         got = sw.spawn(self.ws, REPO, runner=FakeTmux(), require_sentinel=False)
@@ -482,6 +488,7 @@ class TestRuntimeStartFailure(Base):
         self.assertIn("KEPT", str(e.exception))
         self.assertIn("attach", str(e.exception))
 
+    @needs_claude_code
     def test_a_retained_worker_records_its_launch_for_its_own_run(self):
         import core_limit_hold
         wid = "a" * 32
@@ -575,6 +582,7 @@ class TestRuntimeStartFailure(Base):
             wi.new_worker_id = orig
         self.assertFalse((self.ws / "state" / "workers" / wid).exists())
 
+    @needs_claude_code
     def test_the_recorded_session_id_is_the_one_the_runtime_is_told(self):
         """Lineage is only truthful if the id in the record IS the CLI session."""
         t = FakeTmux()
@@ -582,6 +590,7 @@ class TestRuntimeStartFailure(Base):
         sessions = wi.sessions(self.ws, got["worker_id"])
         self.assertEqual(sessions[0]["session_id"], t.launches()[0]["SUTANDO_CLAUDE_SESSION_ID"])
 
+    @needs_claude_code
     def test_the_worker_runs_the_runtime_the_core_is_configured_for(self):
         """No --runtime selection in the launcher argv: WORKER_MODE_RUNTIMES
         below is the only adapter that ever had worker mode, so `runtime` is
@@ -617,6 +626,7 @@ class TestRuntimeStartFailure(Base):
 
 
 class TestWorkerIdRecoveryRefusals(Base):
+    @needs_claude_code
     def test_only_codex_can_restart_by_worker_id(self):
         wid = "a" * 32
         runner = FakeTmux()
@@ -758,6 +768,7 @@ class TestWorkerIsolation(Base):
                          ["bash", "/anchor/repo/skills/worker-pool/scripts/launch-worker-session.sh"])
         self.assertEqual(p["env"]["SUTANDO_CLAUDE_WORKING_DIR"], "/some/other/checkout")
 
+    @needs_claude_code
     def test_two_workers_declare_different_instances_and_sessions(self):
         t = FakeTmux()
         sw.spawn(self.ws, str(REPO), runner=t, require_sentinel=False)

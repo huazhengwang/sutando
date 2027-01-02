@@ -111,6 +111,8 @@ MAP = {
     # worker-pool completion-record contract: the pool skill writes through it
     # and the bridge reads through it, so neither keeps a private predicate.
     "skills/worker-pool/scripts/pool_record.py": "pool_record.py",
+    # how pool_record reads a record on Windows without following a link
+    "src/held_path.py": "held_path.py",
     # the CLI's abnormal-banner grammar (login prompt, provider limit, compaction, parked error), as data
     "src/cli_wedge_patterns.py": "cli_wedge_patterns.py",
     # the tmux tri-state probe and the guarded pane-key send with its two shell scripts

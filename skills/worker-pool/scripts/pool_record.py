@@ -7,8 +7,8 @@ the "is this a record?" predicate live here rather than once per side. The
 bridge is a standalone package that cannot import the skill; it bundles this
 module verbatim (packages/ag2-sparrow/tools/sync_from_src.py).
 
-Stdlib only, no workspace resolution: a caller passes the root it already
-resolved.
+Stdlib only, plus held_path on Windows; no workspace resolution: a caller
+passes the root it already resolved.
 """
 from __future__ import annotations
 
@@ -100,6 +100,17 @@ _PROBE_FLAGS = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
                 | getattr(os, "O_NONBLOCK", 0))
 
 
+def _windows_state(path) -> RecordState:
+    """One open that follows no link, asked what it opened; the worker's folder and `done` must be real too."""
+    try:
+        from . import held_path
+    except ImportError:
+        import held_path
+    if held_path.is_own_file(path, above=2):
+        return RecordState.PRESENT
+    return RecordState.MALFORMED
+
+
 def record_state(path) -> RecordState:
     """Open-based, never lstat: a record is a REGULAR file openable without
     following a symlink. The open cannot wait, so a FIFO or device at the name
@@ -107,9 +118,7 @@ def record_state(path) -> RecordState:
     raises rather than reading as absent, so a caller can abstain instead of
     naming someone else."""
     if not hasattr(os, "O_NOFOLLOW"):
-        # Windows cannot open a directory nor refuse a link at open: the entry itself is read first.
-        if not stat.S_ISREG(os.lstat(str(path)).st_mode):
-            return RecordState.MALFORMED
+        return _windows_state(path)  # os.open cannot refuse a link there
     fd = os.open(str(path), _PROBE_FLAGS)
     try:
         regular = stat.S_ISREG(os.fstat(fd).st_mode)
