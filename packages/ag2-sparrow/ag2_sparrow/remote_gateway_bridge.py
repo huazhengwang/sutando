@@ -8283,8 +8283,30 @@ def _media_route(url: str) -> "str | None":
     return None
 
 
+def _arrived(got: "int | None", announced: "int | None") -> str:
+    """How much of a cut file came, "" when that cannot be told (a broken chunked body)."""
+    if got is None:
+        return ""
+    if not got and not announced:
+        return "empty answer"
+    return f"{got}{'' if announced is None else f' of {announced}'} bytes arrived"
+
+
 class _MediaCut(ValueError):
-    """The connection itself showed that this is not the whole file."""
+    """The connection itself showed that this is not the whole file; `counts` says how much came."""
+
+    def __init__(self, got: "int | None", announced: "int | None"):
+        self.got, self.announced = got, announced  # numbers: a scrubbed exception keeps no text
+        super().__init__(f"media body is short: {self.counts or 'a chunked body broke off'}")
+
+    @property
+    def counts(self) -> str:
+        return _arrived(self.got, self.announced)
+
+
+# The media route has no Range and always sends the whole file, so a cut one is asked for again from the start.
+MEDIA_TRIES = 3
+MEDIA_RETRY_WAIT_S = 1.0
 
 
 class _UnboundedBody(bytes):
@@ -8292,6 +8314,19 @@ class _UnboundedBody(bytes):
 
 
 def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
+    """`_download_once`, asked again for a file the connection cut, within the pass's media deadline."""
+    for attempt in range(1, MEDIA_TRIES + 1):
+        try:
+            return _download_once(url, headers, cap)
+        except _MediaCut:
+            wait, end = MEDIA_RETRY_WAIT_S * attempt, _PASS["media_deadline"]
+            if attempt == MEDIA_TRIES or (end is not None and time.monotonic() + wait >= end):
+                raise
+            _log("asking for the file again")
+            time.sleep(wait)
+
+
+def _download_once(url: str, headers: dict, cap: int) -> bytes:
     """GET raw bytes with an explicit size cap (reads cap+1 then rejects if
     over, so a missing/lying Content-Length can't OOM us). When an
     Authorization header is present, redirects are NOT followed — a
@@ -8308,23 +8343,28 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
                 return None
         timeout = _pass_timeout(30, "media_deadline")  # leaves the task's ack its share of the intake
         end = _PASS["media_deadline"]
-        if end is None:
-            with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
-                status = getattr(resp, "status", 200)
-                if 300 <= status < 400:
-                    raise ValueError(f"authenticated media fetch got a redirect ({status})")
-                data = _body(resp, resp.read(cap + 1))
-                announced = _announced_length(resp)
-        else:
-            data, announced = _download_by(req, _NoRedirect, timeout, end, cap + 1), None  # it raises on a short body
+        try:
+            if end is None:
+                with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    if 300 <= status < 400:
+                        raise ValueError(f"authenticated media fetch got a redirect ({status})")
+                    announced = _announced_length(resp)
+                    data = _body(resp, resp.read(cap + 1))
+            else:
+                data, announced = _download_by(req, _NoRedirect, timeout, end, cap + 1), None  # raises if short
+        except http.client.IncompleteRead as e:
+            data, announced = None, getattr(e, "announced", None)
+            got = None if announced is None else getattr(e, "got", len(e.partial))
+    if data is None:  # raised out here, where nothing rewrites its text
+        _log(f"media body is short: {_arrived(got, announced) or 'a chunked body broke off'}")
+        raise _MediaCut(got, announced)
     if len(data) > cap:
         raise ValueError(f"media exceeds {cap}-byte cap")
     # read(amt) returns a short body without raising when the connection ends early.
-    if announced is not None and len(data) < announced:
-        _log(f"media body is short: {len(data)} of {announced} bytes arrived")
-        raise _MediaCut(f"media body is short: {len(data)} of {announced} bytes")
-    if not data:
-        raise _MediaCut("media body is empty")
+    if (announced is not None and len(data) < announced) or not data:
+        _log(f"media body is short: {_arrived(len(data), announced)}")
+        raise _MediaCut(len(data), announced)
     return data
 
 
@@ -8356,7 +8396,12 @@ def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> by
                 status = getattr(resp, "status", 200)
                 if 300 <= status < 400:
                     raise ValueError(f"authenticated media fetch got a redirect ({status})")
-                return _body(resp, _read_by(resp, end, limit=limit))
+                announced = _announced_length(resp)
+                try:
+                    return _body(resp, _read_by(resp, end, limit=limit))
+                except http.client.IncompleteRead as e:
+                    e.got, e.announced = len(e.partial), announced  # numbers outlive the scrub
+                    raise
         except (OSError, http.client.HTTPException) as e:
             if time.monotonic() >= end and not isinstance(e, urllib.error.HTTPError):
                 raise TimeoutError("the pass's deadline cut the download") from None
@@ -8425,7 +8470,7 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     except Exception as e:  # noqa: BLE001 — drop-in safe
         _log(f"media fetch failed ({diagnostics.describe(e)}) — leaving marker as-is")
         how = (" in time" if _PASS["media_deadline"] is not None and _is_timeout(e)
-               else " completely" if isinstance(e, (_MediaCut, http.client.IncompleteRead)) else "")
+               else " completely" + (f" ({e.counts})" if e.counts else "") if isinstance(e, _MediaCut) else "")
         _MEDIA_NOTES.append((shown, f"couldn't be downloaded{how}"))
         return None
     try:
