@@ -11,7 +11,7 @@ from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 isolate_os_environ()
 from _helpers.fake_kernel32 import NtOs, windows_files  # noqa: E402
 
-import contextlib, ctypes, errno, importlib.util, io, os, shutil, subprocess  # noqa: E401, E402
+import contextlib, ctypes, errno, importlib, importlib.util, io, os, shutil, subprocess  # noqa: E401, E402
 import tempfile, time, types, unittest  # noqa: E401, E402
 from unittest import mock
 
@@ -24,7 +24,13 @@ import pool_delivery as pd, spawn_worker  # noqa: E401, E402
 import launch_hooks, pool_device_connect, pool_identity_request, worker_bootstrap  # noqa: E401, E402
 
 W = "w1"
-HELD_KERNEL32, HELD_ERROR = pd.held_path._kernel32, pd.held_path._error
+# The copies the sparrow package has, loaded without the rest of it.
+COPY = types.ModuleType("sparrow_copy")
+COPY.__path__ = [str(REPO / "packages" / "ag2-sparrow" / "ag2_sparrow")]
+sys.modules["sparrow_copy"] = COPY
+importlib.import_module("sparrow_copy.pool_record")
+importlib.import_module("sparrow_copy.held_path")
+REAL = {held: (held._kernel32, held._error) for held in (pd.held_path, COPY.held_path)}
 WITH_LOCKS = ("pool_account_move", "pool_advertise", "pool_delivery", "pool_manage", "pool_pr_route", "pool_remedy",
               "pool_room_handoff", "pool_roster", "pool_router", "pool_sessions", "spawn_worker", "worker_identity")
 
@@ -242,22 +248,6 @@ class StoreByPath(unittest.TestCase):
                 else:
                     self.assertRaises(OSError, pd.held_path.folder, self.inbox)
 
-    def test_windows_is_asked_through_the_systems_own_library(self):
-        k32, held = mock.Mock(), pd.held_path
-        with mock.patch.object(ctypes, "WinDLL", lambda *a, **k: k32, create=True):
-            self.assertIs(HELD_KERNEL32.__wrapped__(), k32)
-        self.assertEqual(len(k32.CreateFileW.argtypes), 7)
-        k32.configure_mock(**{f"{call}.return_value": 0 for call in (
-            "GetFileInformationByHandleEx", "GetFinalPathNameByHandleW", "GetVolumeInformationByHandleW")})
-        with mock.patch.object(ctypes, "get_last_error", lambda: 5, create=True), \
-                mock.patch.object(ctypes, "FormatError", lambda code: "Access is denied. ", create=True), \
-                mock.patch.object(held, "_kernel32", lambda: k32), mock.patch.object(held, "_error", HELD_ERROR):
-            for ask in (lambda: held._ask(1, 9, 8, "p"), lambda: held._real_path(1, "p"),
-                        lambda: held._require_ntfs(1, "p")):
-                with self.assertRaises(OSError) as caught:
-                    ask()
-                self.assertEqual(caught.exception.strerror, "Access is denied.")
-
     def test_the_archive_is_made_pruned_and_never_followed(self):
         self.assertEqual(pd.prune_archive(self.ws, W), [], "no archive yet")
         held = pd._open_archive(str(self.inbox))
@@ -304,22 +294,87 @@ class StoreByPath(unittest.TestCase):
             self.assertIs(pool_record.read_record_state(folder), pool_record.RecordState.MALFORMED)
 
 
+class HeldPaths(unittest.TestCase):
+    """`src/held_path.py` itself, and the copy the sparrow package has."""
+
+    def each(self):
+        for held in REAL:
+            with self.subTest(held=held.__name__), windows_files(held) as kernel, \
+                    tempfile.TemporaryDirectory(prefix="pool held ") as place:
+                yield held, kernel, Path(place)
+                self.assertFalse(kernel and kernel.open, "a handle was left open")
+
+    def test_a_folder_is_held_by_its_real_path_and_let_go(self):
+        for held, _kernel, place in self.each():
+            inbox = place / "inbox"
+            inbox.mkdir()
+            folder = held.folder(inbox)
+            self.assertTrue(os.path.samefile(folder, inbox))
+            folder.confirm()
+            folder.close()
+            folder.close()
+            (place / "file").write_text("x")
+            self.assertRaises(NotADirectoryError, held.folder, place / "file")
+            self.assertRaises(FileNotFoundError, held.folder, place / "none")
+
+    def test_a_lock_file_is_made_held_and_never_a_folder(self):
+        for held, _kernel, place in self.each():
+            lock = held.lock_file(place / "lock")
+            os.write(lock.fd, b"1")
+            lock.close()
+            self.assertEqual((place / "lock").read_bytes(), b"1")
+            (place / "folder").mkdir()
+            self.assertRaises(OSError, held.lock_file, place / "folder")
+
+    def test_another_object_at_the_path_is_noticed(self):
+        for held, kernel, place in self.each():
+            lock = held.lock_file(place / "lock")
+            lock._id = b"another"
+            with self.assertRaises(OSError) as caught:
+                lock.confirm()
+            self.assertEqual(caught.exception.errno, errno.ESTALE)
+            lock.close()
+            if kernel:                                    # a lock file's name taken by a folder in between
+                with mock.patch.object(held, "_is_folder", return_value=True), self.assertRaises(OSError):
+                    held.lock_file(place / "lock")
+
+    def test_the_nearest_folder_that_exists_names_the_drive(self):
+        for held, _kernel, place in self.each():
+            held.require_supported(place / "not" / "yet" / "there")
+            with windows_files(held, drive="ReFS"), self.assertRaisesRegex(OSError, "isn't supported yet .ReFS"):
+                held.require_supported(place / "not" / "yet")
+            with windows_files(held, busy=99), mock.patch("time.sleep"):
+                self.assertRaises(OSError, held.folder, place)
+
+    def test_windows_is_asked_through_the_systems_own_library(self):
+        for held, (kernel32, error) in REAL.items():
+            with self.subTest(held=held.__name__):
+                self.ask(held, kernel32, error)
+
+    def ask(self, held, kernel32, error):
+        k32 = mock.Mock()
+        with mock.patch.object(ctypes, "WinDLL", lambda *a, **k: k32, create=True):
+            self.assertIs(kernel32.__wrapped__(), k32)
+        self.assertEqual(len(k32.CreateFileW.argtypes), 7)
+        k32.configure_mock(**{f"{call}.return_value": 0 for call in (
+            "GetFileInformationByHandleEx", "GetFinalPathNameByHandleW", "GetVolumeInformationByHandleW")})
+        with mock.patch.object(ctypes, "get_last_error", lambda: 5, create=True), \
+                mock.patch.object(ctypes, "FormatError", lambda code: "Access is denied. ", create=True), \
+                mock.patch.object(held, "_kernel32", lambda: k32), mock.patch.object(held, "_error", error):
+            for ask in (lambda: held._ask(1, 9, 8, "p"), lambda: held._real_path(1, "p"),
+                        lambda: held._require_ntfs(1, "p")):
+                with self.assertRaises(OSError) as caught:
+                    ask()
+                self.assertEqual(caught.exception.strerror, "Access is denied.")
+
+
 class RecordReader(unittest.TestCase):
     """`pool_record` on Windows, in the skill and in the copy the sparrow package has."""
 
     def setUp(self):
         self.ws = Path(tempfile.mkdtemp(prefix="pool records "))
         self.addCleanup(shutil.rmtree, self.ws, True)
-        package = types.ModuleType("record_copy")
-        package.__path__ = [str(REPO / "packages" / "ag2-sparrow" / "ag2_sparrow")]
-        with mock.patch.dict(sys.modules, record_copy=package):
-            copy = importlib.import_module("record_copy.pool_record")
-            copy_held = importlib.import_module("record_copy.held_path")
-            self.readers = [(pool_record, pd.held_path), (copy, copy_held)]
-        for name, module in (("record_copy", package), ("record_copy.held_path", copy_held)):
-            patch = mock.patch.dict(sys.modules, {name: module})
-            patch.start()
-            self.addCleanup(patch.stop)
+        self.readers = [(pool_record, pd.held_path), (COPY.pool_record, COPY.held_path)]
 
     def record(self, where, worker):
         path = where / "workers" / worker / "done" / "task-1.flag"
