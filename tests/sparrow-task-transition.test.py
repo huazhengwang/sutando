@@ -211,7 +211,9 @@ class Ledger(unittest.TestCase):
             with a.transition("tsk_A") as t:
                 t.remember_task({{}}, lease="L1")
                 c = t.claim("ack", serve="L1")
-            Path({str(stall)!r}).write_text(c["op"])
+            ready = Path({str(stall)!r} + ".tmp")
+            ready.write_text(c["op"])
+            os.replace(ready, {str(stall)!r})  # the parent reads as soon as the name exists
             while not Path({str(go)!r}).exists():
                 time.sleep(0.02)
             with a.transition("tsk_A") as t:
