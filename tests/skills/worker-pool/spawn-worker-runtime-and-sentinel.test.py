@@ -174,14 +174,14 @@ class TestRuntimeSelector(unittest.TestCase):
 
 class TestDispatcherHonoursTheSelector(unittest.TestCase):
     def test_the_dispatcher_refuses_a_runtime_it_cannot_launch(self):
-        r = subprocess.run([bash(), str(REPO / "src" / "agent" / "start-cli.sh"),
+        r = subprocess.run([bash(), (REPO / "src" / "agent" / "start-cli.sh").as_posix(),
                             "--runtime", "nonesuch"],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertIn("unsupported core runtime: nonesuch", r.stderr)
 
     def test_a_selector_with_no_value_is_an_error_not_a_silent_default(self):
-        r = subprocess.run([bash(), str(REPO / "src" / "agent" / "start-cli.sh"),
+        r = subprocess.run([bash(), (REPO / "src" / "agent" / "start-cli.sh").as_posix(),
                             "--runtime"], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2, r.stderr)
 
