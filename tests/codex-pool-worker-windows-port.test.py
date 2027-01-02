@@ -14,10 +14,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from _helpers.fake_kernel32 import windows_files
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ
-
 isolate_os_environ()
+
+from _helpers.fake_kernel32 import windows_files
 
 REPO = Path(os.environ.get("SUTANDO_TEST_REPO", Path(__file__).resolve().parents[1])).resolve()
 SCRIPTS = REPO / "skills/worker-pool/scripts"

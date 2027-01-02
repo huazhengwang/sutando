@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
-from _helpers.fake_kernel32 import windows_files  # noqa: E402
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 isolate_os_environ()
+from _helpers.fake_kernel32 import windows_files  # noqa: E402
 
 import contextlib, ctypes, errno, importlib.util, io, os, shutil, subprocess  # noqa: E401, E402
 import tempfile, time, types, unittest  # noqa: E401, E402
@@ -384,7 +384,7 @@ class Commands(unittest.TestCase):
                             'sutando_host_windows() { return 0; }; require_python() { printf %s "$SUTANDO_PY"; }\n'
                             f'__REPO_ROOT=r\n{choose}handler="$1"; HANDLER_COMMAND=("$handler")\n{case}\n'
                             'printf "%s\\n" "${HANDLER_COMMAND[@]}"'), "x", handler],
-                            capture_output=True, text=True, env=dict(os.environ))
+                            capture_output=True, text=True, env=hermetic_env(**env))
                         lane = worker_lane.handler_runner(handler)
                         self.assertEqual(got.stdout.splitlines(), [*([] if direct else [want.as_posix()]), handler],
                                          got.stderr)
@@ -392,7 +392,7 @@ class Commands(unittest.TestCase):
 
     def test_with_no_python_named_the_lane_asks_the_watchers_own_resolver(self):
         found = subprocess.run([worker_lane_bash(), "-c", '. "$1/scripts/python-binary.sh"; resolve_python "$1"', "x",
-                                REPO.as_posix()], capture_output=True, text=True, env=dict(os.environ)).stdout
+                                REPO.as_posix()], capture_output=True, text=True, env=hermetic_env()).stdout
         none = mock.patch.dict(os.environ, {"SUTANDO_PY_BIN": "", "SUTANDO_PY": ""})
         for answer, want in ((None, found), (OSError("no shell"), sys.executable),
                              (subprocess.CompletedProcess([], 1, b"", b""), sys.executable)):
@@ -414,7 +414,7 @@ class Commands(unittest.TestCase):
                 got = subprocess.run([worker_lane_bash(), "-c", '. "$1"; read_task_event_handler_config "$2"', "x",
                                       (REPO / "src/agent/task-event-handler-lookup.sh").as_posix(),
                                       (Path(d) / "c.json").as_posix()], capture_output=True,
-                                     env=dict(os.environ, LC_ALL=locale, SUTANDO_PY_BIN=Path(sys.executable).as_posix()))
+                                     env=hermetic_env(LC_ALL=locale, SUTANDO_PY_BIN=Path(sys.executable).as_posix()))
                 self.assertEqual((got.returncode, got.stdout), (0, handler.as_posix().encode() + b"\n"), (locale, got.stderr))
 
     def test_only_an_exact_1_lets_a_worker_act_as_the_core(self):
@@ -425,7 +425,7 @@ class Commands(unittest.TestCase):
             script = ('. "$1"; py() { case "$1" in -c) printf "%s" "$ANSWER" ;; *) printf "%s\n" "$@" ;; esac; }\n'
                       'worker_mcp_credential /r py w')
             got = subprocess.run([worker_lane_bash(), "-c", script, "x", helper], capture_output=True, text=True,
-                                 env=dict(os.environ, ANSWER=answer))
+                                 env=hermetic_env(ANSWER=answer))
             self.assertEqual("--allow-core" in got.stdout.split(), passed, (answer, got.stdout, got.stderr))
 
 
