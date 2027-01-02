@@ -238,30 +238,42 @@ server_record() {
   "$WORKER_PY" "$(sutando_native_path "$REPO/skills/worker-pool/scripts/worker_server.py")" \
     --workspace "$SUTANDO_WORKSPACE_DIR" --worker "$SUTANDO_INSTANCE_ID" "$@"
 }
+# $1: what new-session printed; without it, or for a session another launch made, the session is asked.
 save_server() {
-  local tries answer
+  local tries answer="${1:-}"
   for ((tries = 10; tries > 0; tries--)); do
-    # Named too: the multiplexer can answer for another session when this one is gone.
-    answer="$(tmux -S "$SOCKET" display-message -p -t "=$SESSION" '#{pid} #{session_name}' 2>/dev/null)" || answer=""
     answer="${answer%$'\r'}"
+    # Named too: the multiplexer can answer for another session when this one is gone.
     if [ "${answer#* }" = "$SESSION" ]; then server_record started "${answer%% *}" && return; fi
-    sleep 0.5
+    [ "$tries" = 10 ] || sleep 0.5
+    answer="$(tmux -S "$SOCKET" display-message -p -t "=$SESSION" '#{pid} #{session_name}' 2>/dev/null)" || answer=""
   done
   return 1
 }
-if sutando_host_windows && ! server_record starting; then
-  echo "launch-codex-worker-session: could not record the start of $SESSION; not starting it" >&2
-  exit 1
+launch_session() {
+  tmux -S "$SOCKET" new-session -d -s "$SESSION" "$@" "${ENV_ARGS[@]}" \
+    "${SUTANDO_PANE_EXEC[@]}" "${CODEX_ARGS[@]}" "$BOOT_PROMPT"
+}
+launched=1
+if sutando_host_windows; then
+  if ! server_record starting; then
+    echo "launch-codex-worker-session: could not record the start of $SESSION; not starting it" >&2
+    exit 1
+  fi
+  # Printed by the start itself: a session whose program ends at once can't be asked afterwards.
+  printed="$(launch_session -P -F '#{pid} #{session_name}')" || launched=""
+  # A lost race too: this launch wrote "starting" over the number the winner had saved.
+  if ! save_server "$printed" && [ -n "$launched" ]; then
+    tmux -S "$SOCKET" kill-session -t "=$SESSION" 2>/dev/null || true
+    echo "launch-codex-worker-session: could not save which process serves $SESSION; it was ended again" >&2
+    exit 1
+  fi
+else
+  launch_session || launched=""
 fi
-if ! tmux -S "$SOCKET" new-session -d -s "$SESSION" "${ENV_ARGS[@]}" \
-    "${SUTANDO_PANE_EXEC[@]}" "${CODEX_ARGS[@]}" "$BOOT_PROMPT"; then
+if [ -z "$launched" ]; then
   echo "launch-codex-worker-session: another launch holds $SESSION" >&2
   exit 75
-fi
-if sutando_host_windows && ! save_server; then
-  tmux -S "$SOCKET" kill-session -t "=$SESSION" 2>/dev/null || true
-  echo "launch-codex-worker-session: could not save which process serves $SESSION; it was ended again" >&2
-  exit 1
 fi
 # >>> codex-app-server-seat
 # This TUI launch won the session name: an earlier seat's declaration would keep its pane read-only.

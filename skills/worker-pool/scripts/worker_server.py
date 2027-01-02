@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
 import windows_process  # noqa: E402
 import worker_identity as wi  # noqa: E402
 
-NEVER_STARTED = {"state": "never-started"}
+NEVER_STARTED, ENDED = {"state": "never-started"}, {"state": "ended"}
 _SYSTEM = 4  # the kernel's own process: its start time tells one run of Windows from the next
 
 
@@ -49,11 +49,11 @@ def starting(workspace, worker_id: str) -> None:
 
 
 def started(workspace, worker_id: str, pid: int) -> bool:
-    """Save the server's number and start time; False when Windows does not name that process."""
+    """Save the server's number and start time, or that it has ended already; False when Windows does not say."""
     listed, began = windows_process.creation_usec(pid)
-    if not listed or not began:
+    if listed is None or listed and not began:
         return False
-    _save(workspace, worker_id, {"state": "started", "pid": pid, "began": began})
+    _save(workspace, worker_id, {"state": "started", "pid": pid, "began": began} if listed else ENDED)
     return True
 
 
@@ -68,7 +68,7 @@ def gone(workspace, worker_id: str) -> "bool | None":
         if state == "starting":
             before, now = record["windows_started"], windows_process.creation_usec(_SYSTEM)[1]
             return True if before and now and before != now else None  # Windows was restarted since
-        return True if state == NEVER_STARTED["state"] else None
+        return True if record in (NEVER_STARTED, ENDED) else None
     except (OSError, ValueError, KeyError, TypeError, wi.IdentityError):
         return None
 
@@ -84,7 +84,7 @@ def main(argv=None) -> int:
         if a.what == "starting":
             starting(a.workspace, a.worker)
         elif not started(a.workspace, a.worker, a.pid):
-            print(f"worker-server: Windows names no running process {a.pid}", file=sys.stderr)
+            print(f"worker-server: Windows does not say whether process {a.pid} runs", file=sys.stderr)
             return 1
     except OSError as e:
         print(f"worker-server: not saved: {e}", file=sys.stderr)

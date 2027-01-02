@@ -182,7 +182,9 @@ class ServerRecordTests(unittest.TestCase):
 
     def test_a_start_whose_server_was_never_saved_is_settled_by_a_restart_of_windows(self):
         worker_server.starting(self.ws, SEAT)
+        running, self.running = self.running, None
         self.assertIs(worker_server.started(self.ws, SEAT, 71), False)
+        self.running = running
         for system, gone in (({4: 1000}, None), (None, None), ({4: 0}, None), ({4: 2000}, True)):
             self.running = system
             self.assertIs(self.gone(), gone, system)
@@ -190,6 +192,12 @@ class ServerRecordTests(unittest.TestCase):
         worker_server.starting(self.ws, SEAT)
         self.running = {4: 2000}
         self.assertIsNone(self.gone(), "no earlier start time to compare with")
+
+    def test_a_server_that_ended_before_it_was_looked_up_is_saved_as_ended(self):
+        worker_server.starting(self.ws, SEAT)
+        self.assertIs(worker_server.started(self.ws, SEAT, 71), True)
+        self.running = None
+        self.assertIs(self.gone(), True)
 
     def test_a_record_that_cannot_be_read_proves_nothing(self):
         worker_server.never_started(self.ws, SEAT)
@@ -218,8 +226,10 @@ class ServerRecordTests(unittest.TestCase):
         at = ["--workspace", str(self.ws), "--worker", SEAT]
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(worker_server.main([*at, "starting"]), 0)
+            running, self.running = self.running, None
             self.assertEqual(worker_server.main([*at, "started", "71"]), 1)
-            self.assertIn("names no running process 71", err.getvalue())
+            self.assertIn("does not say whether process 71 runs", err.getvalue())
+            self.running = running
             self.assertEqual(worker_server.main([*at, "started", "70"]), 0)
             with mock.patch.object(worker_server, "_save", side_effect=OSError("disk full")):
                 self.assertEqual(worker_server.main([*at, "starting"]), 1)
@@ -243,7 +253,7 @@ class ServerRecordTests(unittest.TestCase):
 class LauncherRecordTests(unittest.TestCase):
     """The launcher's part, with a stand-in multiplexer: saved before and after, and ended when it can't be."""
 
-    def launch(self, *, answers, python_fails=""):
+    def launch(self, *, prints="70 mine", answers="", python_fails="", new_session=0):
         tmp = Path(tempfile.mkdtemp(prefix="pool launch "))
         self.addCleanup(shutil.rmtree, tmp, True)
         text = (SCRIPTS / "launch-codex-worker-session.sh").read_text(encoding="utf-8")
@@ -255,28 +265,42 @@ sutando_host_windows() {{ return 0; }}
 sutando_native_path() {{ printf '%s' "$1"; }}
 sleep() {{ :; }}
 python() {{ shift; log "record ${{*:5}}"; [ "${{5}}" != "{python_fails}" ]; }}
-tmux() {{ log "$3"; case "$3" in display-message) printf '%s\\r\\n' "$ANSWER" ;; esac; }}
+tmux() {{ log "$3"; case "$3" in
+  display-message) printf '%s\\r\\n' "$ANSWER" ;;
+  new-session) case " $* " in *" -P -F #{{pid}} #{{session_name}} "*) printf '%s\\r\\n' "$PRINTS" ;; esac; return {new_session} ;;
+esac; }}
 WORKER_PY=python REPO=/r SOCKET=s SESSION=mine BOOT_PROMPT=b ENV_ARGS=(-e A=1) SUTANDO_PANE_EXEC=(codex) CODEX_ARGS=(-x)
 SUTANDO_WORKSPACE_DIR=w SUTANDO_INSTANCE_ID=i
 """
         got = subprocess.run([bash_exe(), "-c", stubs + part], capture_output=True, text=True,
-                             env=hermetic_env(ANSWER=answers))
+                             env=hermetic_env(ANSWER=answers, PRINTS=prints))
         return got.returncode, (tmp / "log").read_text(encoding="utf-8").splitlines(), got.stderr
 
-    def test_the_number_is_saved_around_the_start(self):
-        self.assertEqual(self.launch(answers="70 mine")[:2],
-                         (0, ["record starting", "new-session", "display-message", "record started 70"]))
+    def test_the_number_the_start_prints_is_saved(self):
+        self.assertEqual(self.launch()[:2], (0, ["record starting", "new-session", "record started 70"]))
+
+    def test_a_start_that_prints_nothing_usable_has_its_session_asked(self):
+        for prints in ("", "70 another"):
+            self.assertEqual(self.launch(prints=prints, answers="71 mine")[:2],
+                             (0, ["record starting", "new-session", "display-message", "record started 71"]))
 
     def test_a_start_that_cannot_be_recorded_does_not_happen(self):
-        code, log, err = self.launch(answers="70 mine", python_fails="starting")
+        code, log, err = self.launch(python_fails="starting")
         self.assertEqual((code, log), (1, ["record starting"]), err)
 
     def test_a_server_that_cannot_be_saved_is_ended(self):
-        for answers, fails in (("70 mine", "started"), ("70 another", ""), ("", "")):
-            code, log, err = self.launch(answers=answers, python_fails=fails)
+        for prints, answers, fails in (("70 mine", "70 mine", "started"), ("", "70 another", ""), ("", "", "")):
+            code, log, err = self.launch(prints=prints, answers=answers, python_fails=fails)
             self.assertEqual((code, log[:2], log[-1]), (1, ["record starting", "new-session"], "kill-session"), err)
             self.assertEqual("record started 70" in log, bool(fails))
             self.assertIn("it was ended again", err)
+
+    def test_a_launch_that_lost_the_race_saves_the_winners_number_and_ends_nothing(self):
+        for answers, saved in (("70 mine", ["record started 70"]), ("", [])):
+            code, log, err = self.launch(prints="", answers=answers, new_session=1)
+            self.assertEqual((code, [x for x in log if x.startswith("record started")]), (75, saved), err)
+            self.assertNotIn("kill-session", log)
+            self.assertIn("another launch holds mine", err)
 
 
 class BeatTests(unittest.TestCase):
